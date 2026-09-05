@@ -276,12 +276,13 @@ export function episodeNumberForArtifactTextFile(
 ) {
   const declared = Number(file.episodeNumber);
   if (Number.isInteger(declared) && declared > 0) return declared;
+  if (typeof file.path === "string") {
+    const name = basename(file.path);
+    const explicit = name.match(/(?:^|[-_])EP(\d{1,3})(?!\d)/i) ?? name.match(/第\s*0*(\d{1,3})\s*集/);
+    if (explicit) return Number(explicit[1]);
+  }
   const ordered = Number(artifactEpisodeNumbers[index]);
-  if (Number.isInteger(ordered) && ordered > 0) return ordered;
-  if (typeof file.path !== "string") return null;
-  const name = basename(file.path);
-  const explicit = name.match(/(?:^|[-_])EP(\d{1,3})(?!\d)/i) ?? name.match(/第\s*0*(\d{1,3})\s*集/);
-  return explicit ? Number(explicit[1]) : null;
+  return Number.isInteger(ordered) && ordered > 0 ? ordered : null;
 }
 
 function scriptVersionFromName(name: string) {

@@ -7068,6 +7068,14 @@ export class DramaDatabase {
     const boundSourceFile = sourceFiles.find((item) =>
       item.path === first!.sourceScriptPath && item.sha256 === first!.sourceScriptSha256,
     );
+    const boundEpisodeNumber = boundSourceFile
+      ? episodeNumberForArtifactTextFile(boundSourceFile, -1, [])
+      : null;
+    if (boundEpisodeNumber && boundEpisodeNumber !== episodeNumber) {
+      return fail(
+        `EP${episodeNumber} 拆镜绑定的单集 TXT 明确标记为 EP${boundEpisodeNumber}`,
+      );
+    }
     if (
       boundSourceFile &&
       strongMatches.length &&

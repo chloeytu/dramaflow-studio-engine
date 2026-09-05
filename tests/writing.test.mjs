@@ -38,6 +38,7 @@ test("approved artifact text files keep authoritative episode order for Chinese 
   const episodes = [1, 2, 3, 4, 5];
   assert.equal(episodeNumberForArtifactTextFile({ path: "/project/c098c694efd50cfb-第001集_雪窝里还有气.txt" }, 0, episodes), 1);
   assert.equal(episodeNumberForArtifactTextFile({ path: "/project/hash-第005集.txt" }, 4, episodes), 5);
+  assert.equal(episodeNumberForArtifactTextFile({ path: "/project/hash-第005集.txt" }, 0, episodes), 5);
   assert.equal(episodeNumberForArtifactTextFile({ path: "/project/EP012.txt", episodeNumber: 12 }, 0, [99]), 12);
 });
 
