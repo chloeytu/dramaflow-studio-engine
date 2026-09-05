@@ -1,0 +1,46 @@
+{
+  "title": "墙上的梦",
+  "production": {
+    "aspectRatio": "9:16",
+    "visualMedium": "2D漫剧",
+    "clipDurationSeconds": 5,
+    "productionLevel": "standard",
+    "dialogueMode": "minimal"
+  },
+  "shots": [
+    {
+      "shotNumber": "01",
+      "durationSeconds": 3,
+      "cameraAngle": "平视",
+      "shotSize": "全景",
+      "visual": "清晨的旧公寓走廊，女孩蹲在墙前，墙上的蓝色鸟缓慢睁眼。",
+      "scene": "公寓走廊·清晨",
+      "sound": "远处水管声，铅笔划过墙面。",
+      "notes": "开场保持镜头稳定，先让观众发现鸟在动。",
+      "narrativePurpose": "建立视觉钩子与故事规则。",
+      "shotGroup": "揭示组",
+      "continuityAnchor": "女孩右手的红色铅笔；鸟头朝右。",
+      "generationPrompt": "9:16 竖屏，全景，女孩占画面下方三分之一，清晨冷蓝光，旧公寓走廊，她用红色铅笔画完墙上的蓝色鸟，鸟缓慢睁眼，机位固定，尾帧女孩停笔抬头。",
+      "negativePrompt": "不要多余手指，不要改变服装，不要镜头晃动，不要出现其他人。",
+      "transition": "以女孩抬头动作接下一镜反应。",
+      "assetDependencies": ["女孩角色卡", "走廊场景卡", "红色铅笔"]
+    },
+    {
+      "shotNumber": "02",
+      "durationSeconds": 2.5,
+      "cameraAngle": "侧前方平视",
+      "shotSize": "近景",
+      "visual": "女孩抬头，蓝色羽毛从墙面飘出，落到她鼻尖前。",
+      "scene": "公寓走廊·清晨",
+      "sound": "环境音短暂抽空，羽毛轻响。",
+      "notes": "标志性反应镜。",
+      "narrativePurpose": "确认画作进入现实。",
+      "shotGroup": "揭示组",
+      "continuityAnchor": "女孩仍手持红色铅笔；视线朝右上。",
+      "generationPrompt": "9:16 竖屏，近景，女孩面部占画面二分之一，侧前方平视，清晨冷蓝光，她抬头屏住呼吸，一枚蓝色羽毛从右上方飘到鼻尖前，缓慢微推，尾帧羽毛停在她眼前。",
+      "negativePrompt": "不要改变人物脸型和发型，不要出现多枚羽毛，不要大幅度镜头运动。",
+      "transition": "羽毛停在眼前作为尾帧锚点。",
+      "assetDependencies": ["女孩角色卡", "蓝色羽毛"]
+    }
+  ]
+}

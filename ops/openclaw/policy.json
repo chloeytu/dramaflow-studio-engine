@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "apiBaseUrl": "http://127.0.0.1:4317",
+  "requestTimeoutMs": 5000,
+  "staleMinutes": {
+    "submitting": 3,
+    "generating": 45,
+    "downloading": 10,
+    "retry_wait_overdue": 5,
+    "storyboard_queued": 90,
+    "storyboard_generating": 90,
+    "asset_generating": 120,
+    "writing_running": 240,
+    "writing_validating": 30,
+    "platform_check": 30
+  },
+  "minimumBytes": {
+    "video": 1024,
+    "storyboard": 51200,
+    "asset": 10240
+  },
+  "projectManifestDirectory": "_operations/openclaw",
+  "hashOnMonitor": false,
+  "hashOnDailyAudit": true,
+  "requireSubmissionAudit": true,
+  "writingMonitoringEnabled": false,
+  "openclawExecution": {
+    "enabled": true,
+    "maximumReviewActions": 16,
+    "maximumEscalations": 8,
+    "allowRepositoryRepair": true,
+    "allowBuildAndTests": true,
+    "allowFormalAssetMutation": true,
+    "allowExternalSubmission": false,
+    "allowReconciliation": true
+  },
+  "videoArchive": {
+    "enabled": false
+  }
+}

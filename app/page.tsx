@@ -2,12 +2,15 @@
 
 import {
   AlertTriangle,
+  Archive,
   ArrowRight,
+  BookOpen,
   Check,
   ChevronDown,
   CircleDot,
   Copy,
   Database,
+  Download,
   ExternalLink,
   FileText,
   FileSpreadsheet,
@@ -16,7 +19,7 @@ import {
   Gauge,
   ImagePlus,
   Layers3,
-  Lightbulb,
+  Library,
   LoaderCircle,
   LogIn,
   MonitorPlay,
@@ -27,41 +30,67 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Scissors,
   Send,
   Settings2,
   ShieldCheck,
   Sparkles,
-  Trash2,
   Upload,
+  UserRound,
+  Users,
   X,
   XCircle,
 } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Batch,
   DashboardData,
+  EpisodeWritingState,
   GenerationTask,
   JimengAccountId,
+  NovelDownloadFormat,
+  NovelDownloadJob,
+  NovelLibraryItem,
+  NovelPreview,
+  NovelProvider,
+  NovelProviderId,
+  NovelSearchResult,
+  SeriesAnalysisCapabilities,
+  SeriesAnalysisJob,
   Platform,
   PlatformAccountId,
   Project,
   ProjectAssetDefinition,
+  ProjectAssetExtractionCategory,
+  ProjectAssetExtractionDraftItem,
+  ProjectAssetExtractionRun,
+  ProjectAssetGenerationAttempt,
+  ProjectAssetWorkflowPlan,
+  ProjectAssetWorkflowRun,
+  ProjectAssetOccurrence,
   ProjectAssetPlan,
   ProjectAssetVariant,
+  ProjectCharacterDisplayRole,
   ProjectVisualStyle,
-  RoughCutBatchStatus,
-  CaptionJobStatus,
-  SubtitleEraseJobStatus,
   StoryboardAssetKind,
   StoryboardAssetSlot,
   StoryboardAutomationSettings,
   StoryboardReferenceKind,
+  StoryboardScope,
   StoryboardShot,
   StoryboardShotStatus,
   XiaoyunqueAccountId,
 } from "../shared/types";
 import { requestHeaders } from "../shared/http";
+import { coalesceAsync } from "../shared/async-control";
+import { formatSeriesToolMessage } from "../shared/series-tool-display";
+import { compareSceneDefinitionsByNarrativeOrder } from "../shared/project-asset-order";
+import { WorkCenter } from "./components/work-center";
+import { AutoEditWorkflow, PlatformAccountSettings } from "./components/auto-edit-workflow";
+import { ScriptKnowledgeWorkbench } from "./components/script-knowledge-workbench";
+import { ScriptBuilderWorkbench } from "./components/script-builder-workbench";
+import { CharacterAssetLibraryPanel } from "./components/character-asset-library";
 
 const API = "http://127.0.0.1:4317";
 
@@ -101,9 +130,10 @@ const VISUAL_STYLE_OPTIONS: Array<{ value: ProjectVisualStyle; label: string }> 
   { value: "modern", label: "现代现实" },
   { value: "tang", label: "唐朝" },
   { value: "song", label: "宋朝" },
+  { value: "ming", label: "明朝" },
   { value: "sci_fi", label: "科幻" },
   { value: "post_apocalyptic", label: "末世" },
-  { value: "custom", label: "自定义/混合世界" },
+  { value: "custom", label: "自定义（未填写时待设置）" },
 ];
 
 const storyboardStatusMeta: Record<StoryboardShotStatus, string> = {
@@ -123,9 +153,416 @@ const projectAssetStatusName: Record<ProjectAssetVariant["status"], string> = {
   needs_reference: "需身份参考",
   needs_generation: "待生成",
   generating: "生成中",
+  reviewing: "审核中",
   ready: "图片已就绪",
+  stale: "已失效",
   validation_failed: "校验失败",
+  needs_review: "待审核",
+  archived: "已归档",
 };
+
+function projectAssetPhase(variant: ProjectAssetVariant) {
+  const codePhase = /^A(\d{1,3})-/.exec(variant.variantCode)?.[1];
+  if (codePhase) return `${codePhase}岁`;
+  const phase = variant.label.split("·", 1)[0]?.trim();
+  return phase && phase !== "身份母版" ? phase : "默认年龄阶段";
+}
+
+function matchingIdentityVariant(
+  look: ProjectAssetVariant,
+  identities: ProjectAssetVariant[],
+) {
+  const phase = projectAssetPhase(look);
+  return identities.find((identity) => projectAssetPhase(identity) === phase) ?? identities[0] ?? null;
+}
+
+const ANONYMOUS_PRODUCTION_ROLE_NAME = /^(?:导演|副导演|执行导演|制片|制片人|场记|摄影师|摄影指导|灯光师|录音师|化妆师|造型师|爆破师|特技协调(?:员)?|director|assistant director|producer|script supervisor|cinematographer|gaffer|sound mixer|makeup artist|stylist|stunt coordinator)$/i;
+
+function projectAssetDefinitionIsPrincipal(
+  definition: ProjectAssetDefinition,
+  occurrences: ProjectAssetOccurrence[],
+) {
+  if (definition.kind !== "character_individual" || definition.tier !== "hero") return false;
+  if (!ANONYMOUS_PRODUCTION_ROLE_NAME.test(definition.canonicalName.trim())) return true;
+  const sceneCount = new Set(occurrences
+    .filter((occurrence) => occurrence.assetId === definition.id)
+    .map((occurrence) => `${occurrence.episodeNumber}:${occurrence.sceneKey}`)).size;
+  return sceneCount >= 8;
+}
+
+function PrincipalCharacterAssetStudio({
+  definitions,
+  variants,
+  occurrences,
+  busy,
+  onGenerate,
+  onUploadReference,
+  onUploadImage,
+  onReveal,
+  onOpenWardrobeFolder,
+}: {
+  definitions: ProjectAssetDefinition[];
+  variants: ProjectAssetVariant[];
+  occurrences: ProjectAssetOccurrence[];
+  busy: string | null;
+  onGenerate: (variantIds: string[]) => Promise<void>;
+  onUploadReference: (variantId: string, file: File) => Promise<void>;
+  onUploadImage: (variant: ProjectAssetVariant, file: File) => Promise<void>;
+  onReveal: (variant: ProjectAssetVariant, canonicalName: string) => Promise<void>;
+  onOpenWardrobeFolder: (canonicalName: string) => Promise<void>;
+}) {
+  const principals = definitions
+    .filter((definition) => projectAssetDefinitionIsPrincipal(definition, occurrences))
+    .sort((left, right) => left.canonicalName.localeCompare(right.canonicalName));
+  if (!principals.length) return null;
+  const variantEpisodes = (variantId: string) => [...new Set(occurrences
+    .filter((occurrence) => occurrence.variantId === variantId)
+    .map((occurrence) => occurrence.episodeNumber))]
+    .sort((left, right) => left - right);
+  const imageUrl = (variant: ProjectAssetVariant) => variant.variantType === "identity" && variant.referencePath
+    ? `${API}/api/project-asset-variants/${variant.id}/reference-file?v=${variant.referenceChecksum ?? variant.updatedAt}`
+    : variant.imagePath
+      ? `${API}/api/project-asset-variants/${variant.id}/file?v=${variant.checksum ?? variant.updatedAt}`
+      : null;
+
+  return <section className="principal-character-studio" aria-label="主角头像与多套服装">
+    <div className="principal-studio-heading">
+      <div><p className="eyebrow">人物身份锁定</p><h3>身份角色卡 · 剧情换装系谱</h3><small>身份卡锁定脸、年龄、肤色、体型与气质；下方每套换装锁定当前剧情阶段的完整服装、发型、妆容、鞋履和配饰。</small></div>
+      <span><ShieldCheck size={13} /> 无头像不生成服装</span>
+    </div>
+    <div className="principal-character-list">
+      {principals.map((definition) => {
+        const characterVariants = variants.filter((variant) => variant.assetId === definition.id);
+        const identities = characterVariants.filter((variant) => variant.variantType === "identity");
+        const looks = characterVariants.filter((variant) => variant.variantType === "look");
+        const readyLooks = looks.filter((look) => Boolean(look.imagePath) && look.status !== "validation_failed").length;
+        const pendingLookIds = looks.filter((look) => {
+          const identity = matchingIdentityVariant(look, identities);
+          const identityReady = Boolean(identity?.imagePath || identity?.referencePath);
+          return identityReady && (!look.imagePath || look.status === "validation_failed") && look.status !== "generating" && Boolean(look.sourceSlotId);
+        }).map((look) => look.id);
+        const bulkGenerationBusy = busy === "development-assets-generate";
+        return <article key={definition.id} className="principal-character-card">
+          <header className="principal-character-head">
+            <div><span className="principal-monogram">{definition.canonicalName.slice(0, 1).toLocaleUpperCase()}</span><div><h4>{definition.canonicalName}</h4><p>{definition.description}</p></div></div>
+            <span>{identities.filter((identity) => identity.imagePath || identity.referencePath).length}/{identities.length} 头像 · {readyLooks}/{looks.length} 服装就绪</span>
+          </header>
+          <div className="yearbook-identity-row">
+            {identities.map((identity) => {
+              const source = imageUrl(identity);
+              const generationBusy = busy === `development-asset-generate-${identity.id}`;
+              const referenceBusy = busy === `project-asset-reference-${identity.id}`;
+              return <div key={identity.id} id={`project-asset-${identity.id}`} className={`yearbook-identity-card ${source ? "is-ready" : "is-empty"}`}>
+                <div className="yearbook-photo">
+                  {source ? <img className={identity.referencePath ? "" : identity.imagePath ? "identity-sheet-crop" : ""} src={source} alt={`${definition.canonicalName}${identity.label}身份母版`} /> : <div><span>{definition.canonicalName.slice(0, 1).toLocaleUpperCase()}</span><small>IDENTITY<br />MASTER</small></div>}
+                  {identity.imagePath && <button type="button" className="asset-folder-button" title="在 Finder 中显示" disabled={busy === `reveal-project-asset-${identity.id}`} onClick={() => void onReveal(identity, definition.canonicalName)}><FolderOpen size={13} /></button>}
+                </div>
+                <div className="yearbook-caption"><strong>{definition.canonicalName}</strong><span>{identity.label}</span><small>{source ? "头像母版已锁定" : "等待生成或上传"}</small></div>
+                <div className="yearbook-actions">
+                  <label className={`secondary-button ${referenceBusy ? "disabled" : ""}`}>
+                    {referenceBusy ? <LoaderCircle className="spin" size={12} /> : <Upload size={12} />} {identity.referencePath ? "更换头像" : "上传头像"}
+                    <input type="file" accept="image/*" disabled={referenceBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void onUploadReference(identity.id, file); event.target.value = ""; }} />
+                  </label>
+                  <button type="button" className="primary-button" disabled={generationBusy || identity.status === "generating" || !identity.sourceSlotId} onClick={() => void onGenerate([identity.id])}>
+                    {generationBusy || identity.status === "generating" ? <LoaderCircle className="spin" size={12} /> : <Sparkles size={12} />} {identity.imagePath ? "重生头像" : "生成头像"}
+                  </button>
+                </div>
+              </div>;
+            })}
+            {!identities.length && <div className="identity-missing-notice"><AlertTriangle size={18} /><strong>未抽取到身份母版</strong><small>请重新执行全文资产抽取后再生成服装。</small></div>}
+          </div>
+          <div className="principal-look-heading">
+            <div><strong>场景服装</strong><small>每套图都使用上方对应年龄阶段的头像母版</small></div>
+            <button type="button" className="primary-button principal-look-generate-all" disabled={!pendingLookIds.length || Boolean(busy)} onClick={() => void onGenerate(pendingLookIds)}>
+              {bulkGenerationBusy ? <LoaderCircle className="spin" size={12} /> : <Sparkles size={12} />}
+              {pendingLookIds.length ? `一键生成待补服装（${pendingLookIds.length}）` : "服装已补齐"}
+            </button>
+            <button type="button" className="secondary-button principal-look-folder-button" disabled={busy === `reveal-wardrobe-folder-${definition.id}`} onClick={() => void onOpenWardrobeFolder(definition.canonicalName)}>
+              {busy === `reveal-wardrobe-folder-${definition.id}` ? <LoaderCircle className="spin" size={12} /> : <FolderOpen size={12} />}
+              打开服装文件夹
+            </button>
+          </div>
+          <div className="principal-look-grid">
+            {looks.map((look) => {
+              const identity = matchingIdentityVariant(look, identities);
+              const identityReady = Boolean(identity?.imagePath || identity?.referencePath);
+              const needsRegeneration = look.status === "validation_failed";
+              const source = needsRegeneration ? null : imageUrl(look);
+              const episodes = variantEpisodes(look.id);
+              const generationBusy = busy === `development-asset-generate-${look.id}`;
+              const uploadBusy = busy === `project-asset-upload-${look.id}`;
+              return <div key={look.id} id={`project-asset-${look.id}`} className={`principal-look-card ${identityReady ? "identity-bound" : "identity-blocked"} ${needsRegeneration ? "format-invalid" : ""}`}>
+                <div className="principal-look-preview">{source ? <img src={source} alt={`${definition.canonicalName}${look.label}`} /> : <div>{needsRegeneration ? <AlertTriangle size={22} /> : <ImagePlus size={22} />}<span>{needsRegeneration ? "旧版格式不合格，请重生成" : "等待服装图"}</span></div>}</div>
+                <div className="principal-look-copy">
+                  <div className="identity-binding-badge">{identityReady ? <><ShieldCheck size={11} /> 已绑定 {identity?.label}</> : <><AlertTriangle size={11} /> 缺少对应头像</>}</div>
+                  <strong>{look.label}</strong><p>{look.description}</p><small>{episodes.length ? `场次：EP${episodes.map((episode) => String(episode).padStart(2, "0")).join("、EP")}` : "尚未绑定集数"}</small>
+                  <div className="principal-look-actions">
+                    <label className={`secondary-button ${uploadBusy ? "disabled" : ""}`}><Upload size={12} /> 上传<input type="file" accept="image/*" disabled={uploadBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void onUploadImage(look, file); event.target.value = ""; }} /></label>
+                    <button type="button" className="primary-button" title={identityReady ? undefined : "请先生成或上传上方头像母版"} disabled={!identityReady || generationBusy || bulkGenerationBusy || look.status === "generating" || !look.sourceSlotId} onClick={() => void onGenerate([look.id])}>{generationBusy || look.status === "generating" ? <LoaderCircle className="spin" size={12} /> : <Sparkles size={12} />} {look.imagePath ? "重生成" : "生成"}</button>
+                  </div>
+                </div>
+              </div>;
+            })}
+          </div>
+        </article>;
+      })}
+    </div>
+  </section>;
+}
+
+interface SceneLibrarySnapshot {
+  contract: { status: string; provider: string; anchorVariantIds: string[] } | null;
+  summary: { definitionCount: number; variantCount: number; currentReadyCount: number; missingFileCount: number; staleCount: number; needsReviewCount: number };
+  definitions: ProjectAssetDefinition[];
+  variants: ProjectAssetVariant[];
+  occurrences: ProjectAssetOccurrence[];
+  attempts: ProjectAssetGenerationAttempt[];
+}
+
+function SceneAssetLibraryPanel({ project }: { project: Project }) {
+  const [snapshot, setSnapshot] = useState<SceneLibrarySnapshot | null>(null);
+  const [error, setError] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("all");
+  const [scope, setScope] = useState("all");
+  const [light, setLight] = useState("all");
+  const [episode, setEpisode] = useState("");
+  const reload = useCallback(async () => {
+    try {
+      setError("");
+      setSnapshot(await api<SceneLibrarySnapshot>(`/api/projects/${project.id}/scene-assets`));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "场景库读取失败");
+    }
+  }, [project.id]);
+  useEffect(() => {
+    const timeout = window.setTimeout(() => void reload(), 0);
+    return () => window.clearTimeout(timeout);
+  }, [reload]);
+
+  const families = useMemo(() => {
+    if (!snapshot) return [];
+    const targetEpisode = Number(episode);
+    return snapshot.definitions.map((definition) => {
+      const variants = snapshot.variants.filter((variant) => variant.assetId === definition.id);
+      const occurrences = snapshot.occurrences.filter((item) => item.assetId === definition.id);
+      return { definition, variants, occurrences };
+    }).filter(({ definition, variants, occurrences }) => {
+      if (query && !`${definition.canonicalName} ${definition.aliases.join(" ")}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())) return false;
+      if (status !== "all" && !variants.some((variant) => variant.status === status)) return false;
+      if (scope !== "all" && !variants.some((variant) => variant.sceneProfile?.interiorExterior === scope)) return false;
+      if (light !== "all" && !variants.some((variant) => variant.sceneProfile?.lightPeriod === light)) return false;
+      if (episode && Number.isFinite(targetEpisode) && !occurrences.some((item) => item.episodeNumber === targetEpisode)) return false;
+      return true;
+    }).sort((left, right) => compareSceneDefinitionsByNarrativeOrder(left.definition, right.definition, snapshot.occurrences));
+  }, [snapshot, query, status, scope, light, episode]);
+
+  const act = async (id: string, action: () => Promise<unknown>) => {
+    setBusyId(id);
+    setError("");
+    try { await action(); await reload(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "操作失败"); }
+    finally { setBusyId(null); }
+  };
+  const visibleRegenerationIds = families.flatMap((family) => family.variants)
+    .filter((variant) => ["needs_generation", "validation_failed", "stale"].includes(variant.status))
+    .map((variant) => variant.id);
+
+  return <section id="scene-asset-library" className="scene-library-panel" aria-label="场景库">
+    <div className="scene-library-head">
+      <div><p className="eyebrow">全项目一级资产模块</p><h3>场景库</h3><small>场景按剧情首次出现顺序排列；每个场景内按时段和正反视角管理。</small></div>
+      <div className="scene-library-metrics">
+        <span>{snapshot?.summary.definitionCount ?? 0} 场景</span>
+        <span>{snapshot?.summary.currentReadyCount ?? 0}/{snapshot?.summary.variantCount ?? 0} 当前变体</span>
+        <span>{snapshot?.contract?.status === "approved" ? "风格锚点已确认" : "等待风格锚点"}</span>
+      </div>
+    </div>
+    <div className="scene-library-toolbar">
+      <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索地点或别名" />
+      <select value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">全部状态</option><option value="ready">已就绪</option><option value="reviewing">审核中</option><option value="needs_review">待审核</option><option value="stale">已失效</option><option value="needs_generation">待生成</option></select>
+      <select value={scope} onChange={(event) => setScope(event.target.value)}><option value="all">全部内外景</option><option value="interior">内景</option><option value="exterior">外景</option></select>
+      <select value={light} onChange={(event) => setLight(event.target.value)}><option value="all">全部时段</option><option value="base">基础</option><option value="day">日景</option><option value="night">夜景</option><option value="dawn">清晨</option><option value="dusk">黄昏</option></select>
+      <input className="scene-episode-filter" value={episode} onChange={(event) => setEpisode(event.target.value.replace(/\D/g, ""))} placeholder="集数" />
+      <button type="button" className="secondary-button" disabled={Boolean(busyId)} onClick={() => void reload()}><RefreshCw size={13} />刷新</button>
+      <button type="button" className="primary-button" disabled={!visibleRegenerationIds.length || Boolean(busyId)} onClick={() => void act("batch-generate", () => api(`/api/projects/${project.id}/scene-assets/generate`, { method: "POST", body: JSON.stringify({ variantIds: visibleRegenerationIds, provider: "codex" }) }))}>{busyId === "batch-generate" ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}批量生成（{visibleRegenerationIds.length}）</button>
+    </div>
+    {error && <div className="writing-blocker"><AlertTriangle size={15} /><span>{error}</span></div>}
+    {!snapshot ? <div className="scene-library-empty"><LoaderCircle className="spin" size={18} />读取场景库…</div> : !families.length ? <div className="scene-library-empty"><ImagePlus size={20} />当前筛选没有场景；可先从正式剧本抽取或原位导入现成场景库。</div> : <div className="scene-family-list">
+      {families.map(({ definition, variants, occurrences }) => {
+        const episodes = [...new Set(occurrences.filter((item) => item.sourceAuthority === "approved_script").map((item) => item.episodeNumber))].sort((a, b) => a - b);
+        const legacyEpisodes = [...new Set(occurrences.filter((item) => item.sourceAuthority === "legacy_scene_prompt").map((item) => item.episodeNumber))].sort((a, b) => a - b);
+        return <details key={definition.id} className="scene-family-card" open={families.length <= 4}>
+          <summary><div><strong>{definition.canonicalName}</strong><small>{definition.sceneProfile?.interiorExterior === "interior" ? "内景" : "外景"} · {variants.length}个变体{definition.sceneProfile?.locationId ? ` · 场景ID ${definition.sceneProfile.locationId}` : " · 旧项目名称映射"}</small></div><div><span>{episodes.length ? `正式：EP${episodes.join("、")}` : legacyEpisodes.length ? `旧提示词：EP${legacyEpisodes.join("、")}` : "尚未绑定正式集场"}</span><span>{variants.filter((item) => item.status === "ready").length}/{variants.length} 就绪</span></div></summary>
+          <div className="scene-variant-grid">
+            {variants.map((variant) => {
+              const attempts = snapshot.attempts.filter((item) => item.variantId === variant.id);
+              return <article key={variant.id} className={`scene-variant-card status-${variant.status}`}>
+                <div className="scene-variant-image">{variant.imagePath ? <img src={`${API}/api/project-asset-variants/${variant.id}/file?v=${variant.checksum ?? variant.updatedAt}`} alt={`${definition.canonicalName}${variant.label}`} /> : <div><ImagePlus size={22} />等待场景图</div>}</div>
+                <div className="scene-variant-copy"><header><strong>{variant.label}</strong><span>{projectAssetStatusName[variant.status]}</span></header><small>{variant.variantCode} · {variant.sceneProfile?.anchors.slice(0, 3).join(" / ")}</small><p>{variant.description}</p>
+                  <div className="scene-variant-actions">
+                    <button type="button" className="secondary-button" disabled={!variant.imagePath || busyId === `reveal-${variant.id}`} onClick={() => void act(`reveal-${variant.id}`, () => api(`/api/project-asset-variants/${variant.id}/reveal`, { method: "POST" }))}><FolderOpen size={12} />打开文件夹</button>
+                    <label className={`secondary-button ${busyId === `upload-${variant.id}` ? "disabled" : ""}`}><Upload size={12} />上传现成图<input type="file" accept="image/png" disabled={busyId === `upload-${variant.id}`} onChange={(event) => { const file = event.target.files?.[0]; if (file) { const form = new FormData(); form.append("file", file); void act(`upload-${variant.id}`, () => api(`/api/project-asset-variants/${variant.id}/image`, { method: "POST", body: form })); } event.target.value = ""; }} /></label>
+                    <button type="button" className="secondary-button" disabled={!variant.imagePath || variant.review?.decision === "pass" || busyId === `review-${variant.id}`} onClick={() => void act(`review-${variant.id}`, () => api(`/api/project-asset-variants/${variant.id}/review`, { method: "POST", body: JSON.stringify({ decision: "pass", reviewer: "user", notes: "用户在片场工作台确认当前场景变体" }) }))}><ShieldCheck size={12} />审核通过</button>
+                    <button type="button" className="primary-button" disabled={!variant.sourceSlotId || variant.status === "generating" || busyId === `generate-${variant.id}`} onClick={() => void act(`generate-${variant.id}`, () => api(`/api/projects/${project.id}/scene-assets/generate`, { method: "POST", body: JSON.stringify({ variantIds: [variant.id], provider: "codex" }) }))}><Sparkles size={12} />单张返工</button>
+                  </div>
+                  <details className="scene-variant-details"><summary>提示词、质检与历史版本</summary><pre>{variant.generationPrompt}</pre><p>质检：{variant.review?.decision ?? "未审核"} {variant.review?.notes ?? ""}</p>{attempts.map((attempt) => <div key={attempt.id} className="scene-attempt-row"><span>v{String(attempt.attemptNumber).padStart(3, "0")} · {attempt.provider} · {attempt.status}{attempt.isCurrent ? " · 当前" : ""}</span>{!attempt.isCurrent && !attempt.review && <button type="button" className="secondary-button" onClick={() => void act(`review-attempt-${attempt.id}`, () => api(`/api/project-asset-attempts/${attempt.id}/review`, { method: "POST", body: JSON.stringify({ decision: "pass", notes: "用户审核上传版本并设为当前", selectIfPassed: true }) }))}>审核并设为当前</button>}{!attempt.isCurrent && attempt.review?.decision === "pass" && <button type="button" className="secondary-button" onClick={() => void act(`select-${attempt.id}`, () => api(`/api/project-asset-variants/${variant.id}/select-attempt`, { method: "POST", body: JSON.stringify({ attemptId: attempt.id }) }))}>切换版本</button>}</div>)}</details>
+                </div>
+              </article>;
+            })}
+          </div>
+        </details>;
+      })}
+    </div>}
+  </section>;
+}
+
+type AssetCatalogFilter = "all" | "people" | "wardrobe" | "animal" | "scene" | "prop";
+const characterDisplayRoleOrder: Record<ProjectCharacterDisplayRole, number> = { lead: 0, antagonist: 1, supporting: 2 };
+const characterDisplayRoleLabel: Record<ProjectCharacterDisplayRole, string> = { lead: "主角", antagonist: "反派", supporting: "配角" };
+const variantDisplayOrder: Record<ProjectAssetVariant["variantType"], number> = { identity: 0, look: 1, state: 2, age_phase: 3, base: 4, view: 4, lighting: 4 };
+const assetKindDisplayOrder: Record<ProjectAssetDefinition["kind"], number> = { character_individual: 0, character_ensemble: 1, crowd: 2, animal: 3, scene: 4, prop: 5 };
+
+function ProjectAssetCatalogPanel({
+  project,
+  definitions,
+  variants,
+  occurrences,
+  busy,
+  onGenerate,
+  onUploadReference,
+  onUploadImage,
+  onReveal,
+}: {
+  project: Project;
+  definitions: ProjectAssetDefinition[];
+  variants: ProjectAssetVariant[];
+  occurrences: ProjectAssetOccurrence[];
+  busy: string | null;
+  onGenerate: (variantIds?: string[]) => Promise<void>;
+  onUploadReference: (variantId: string, file: File) => Promise<void>;
+  onUploadImage: (variant: ProjectAssetVariant, file: File) => Promise<void>;
+  onReveal: (variant: ProjectAssetVariant, canonicalName: string) => Promise<void>;
+}) {
+  const [filter, setFilter] = useState<AssetCatalogFilter>("all");
+  const [query, setQuery] = useState("");
+  const definitionsById = useMemo(
+    () => new Map(definitions.map((definition) => [definition.id, definition])),
+    [definitions],
+  );
+  const matchesFilter = (definition: ProjectAssetDefinition, variant: ProjectAssetVariant) => {
+    if (filter === "all") return true;
+    if (filter === "people") return ["character_individual", "character_ensemble", "crowd"].includes(definition.kind);
+    if (filter === "wardrobe") return definition.kind === "character_individual" && ["identity", "look"].includes(variant.variantType);
+    return definition.kind === filter;
+  };
+  const matchingVariants = variants.filter((variant) => {
+    const definition = definitionsById.get(variant.assetId);
+    if (!definition || !matchesFilter(definition, variant)) return false;
+    return !query || `${definition.canonicalName} ${definition.aliases.join(" ")} ${variant.label}`.toLocaleLowerCase().includes(query.toLocaleLowerCase());
+  });
+  const visibleDefinitions = definitions
+    .filter((definition) => matchingVariants.some((variant) => variant.assetId === definition.id))
+    .sort((left, right) => {
+      const kindDifference = assetKindDisplayOrder[left.kind] - assetKindDisplayOrder[right.kind];
+      if (kindDifference) return kindDifference;
+      if (left.kind === "character_individual" && right.kind === "character_individual") {
+        const leftRole = left.displayRole ?? (left.tier === "hero" ? "lead" : "supporting");
+        const rightRole = right.displayRole ?? (right.tier === "hero" ? "lead" : "supporting");
+        return characterDisplayRoleOrder[leftRole] - characterDisplayRoleOrder[rightRole] || left.canonicalName.localeCompare(right.canonicalName, "zh-CN");
+      }
+      if (left.kind === "scene" && right.kind === "scene") {
+        return compareSceneDefinitionsByNarrativeOrder(left, right, occurrences);
+      }
+      return left.canonicalName.localeCompare(right.canonicalName, "zh-CN");
+    });
+  const pendingIds = matchingVariants
+    .filter((variant) => ["needs_generation", "validation_failed", "stale"].includes(variant.status) && Boolean(variant.sourceSlotId))
+    .map((variant) => variant.id);
+  const kindCounts = {
+    people: definitions.filter((item) => ["character_individual", "character_ensemble", "crowd"].includes(item.kind)).length,
+    wardrobe: variants.filter((item) => item.variantType === "look").length,
+    animal: definitions.filter((item) => item.kind === "animal").length,
+    scene: definitions.filter((item) => item.kind === "scene").length,
+    prop: definitions.filter((item) => item.kind === "prop").length,
+  };
+  const filters: Array<{ id: AssetCatalogFilter; label: string; count: number }> = [
+    { id: "all", label: "全部", count: variants.length },
+    { id: "people", label: "人物", count: kindCounts.people },
+    { id: "wardrobe", label: "服装", count: kindCounts.wardrobe },
+    { id: "animal", label: "动物", count: kindCounts.animal },
+    { id: "scene", label: "场景", count: kindCounts.scene },
+    { id: "prop", label: "道具", count: kindCounts.prop },
+  ];
+
+  const renderVariantCard = (variant: ProjectAssetVariant, definition: ProjectAssetDefinition) => {
+    const identity = variant.variantType === "look"
+      ? matchingIdentityVariant(variant, variants.filter((item) => item.assetId === variant.assetId && item.variantType === "identity"))
+      : null;
+    const generationBlocked = variant.variantType === "look" && !identity?.referencePath && !identity?.imagePath;
+    const image = variant.variantType === "identity" && variant.referencePath
+      ? `${API}/api/project-asset-variants/${variant.id}/reference-file?v=${variant.referenceChecksum ?? variant.updatedAt}`
+      : variant.imagePath
+        ? `${API}/api/project-asset-variants/${variant.id}/file?v=${variant.checksum ?? variant.updatedAt}`
+        : null;
+    const episodes = [...new Set(occurrences.filter((item) => item.variantId === variant.id).map((item) => item.episodeNumber))].sort((a, b) => a - b);
+    const generationBusy = busy === `development-asset-generate-${variant.id}`;
+    const uploadBusy = busy === `project-asset-upload-${variant.id}`;
+    const referenceBusy = busy === `project-asset-reference-${variant.id}`;
+    return <article className={`asset-catalog-card status-${variant.status}`} key={variant.id}>
+      <div className="asset-catalog-preview">
+        {image ? <img loading="lazy" src={image} alt={`${definition.canonicalName} ${variant.label}`} /> : <div><ImagePlus size={20} /><span>等待资产图</span></div>}
+        <span>{projectAssetStatusName[variant.status]}</span>
+      </div>
+      <div className="asset-catalog-copy"><strong>{variant.variantType === "identity" ? "身份母版" : variant.label}</strong><small>{variant.variantCode}</small><p>{episodes.length ? `对应：EP${episodes.map((item) => String(item).padStart(2, "0")).join("、EP")}` : "全剧通用"}</p></div>
+      <div className="asset-catalog-actions">
+        {variant.variantType === "identity" && <label className={`secondary-button ${referenceBusy ? "disabled" : ""}`}><ShieldCheck size={12} />{variant.referencePath ? "换头像" : "传头像"}<input type="file" accept="image/*" disabled={referenceBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void onUploadReference(variant.id, file); event.target.value = ""; }} /></label>}
+        <label className={`secondary-button ${uploadBusy ? "disabled" : ""}`}><Upload size={12} />上传<input type="file" accept="image/*" disabled={uploadBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void onUploadImage(variant, file); event.target.value = ""; }} /></label>
+        <button type="button" className="primary-button" title={generationBlocked ? "先生成或上传对应身份头像" : undefined} disabled={generationBusy || variant.status === "generating" || generationBlocked || !variant.sourceSlotId} onClick={() => void onGenerate([variant.id])}>{generationBusy || variant.status === "generating" ? <LoaderCircle className="spin" size={12} /> : <Sparkles size={12} />}{variant.imagePath ? "重生成" : "生成"}</button>
+        <button type="button" className="secondary-button" disabled={!variant.imagePath || busy === `reveal-project-asset-${variant.id}`} onClick={() => void onReveal(variant, definition.canonicalName)}><FolderOpen size={12} />文件</button>
+      </div>
+    </article>;
+  };
+  const typeLabel = (definition: ProjectAssetDefinition) => definition.kind === "character_individual" ? "角色" : definition.kind === "character_ensemble" ? "群像" : definition.kind === "crowd" ? "群众" : definition.kind === "animal" ? "动物" : definition.kind === "scene" ? "场景" : "道具";
+  const scenePeriodOrder = { base: 0, dawn: 1, day: 2, dusk: 3, night: 4 } as const;
+  const sceneViewOrder = { front: 0, reverse: 1 } as const;
+
+  return <section id="project-asset-catalog" className="project-asset-catalog" aria-label="全部项目资产">
+    <header className="asset-catalog-head">
+      <div><p className="eyebrow">项目资产成品</p><h3>全部资产</h3><small>场景按剧情首次出现顺序排列；来源文档、提示词和证据默认收起。</small></div>
+      <div className="asset-catalog-metrics"><span>{definitions.length} 项</span><span>{variants.filter((item) => item.status === "ready").length}/{variants.length} 图就绪</span><button type="button" className="primary-button" disabled={!pendingIds.length || Boolean(busy)} onClick={() => void onGenerate(pendingIds)}>{busy === "development-assets-generate" ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}补齐待生成（{pendingIds.length}）</button></div>
+    </header>
+    <div className="asset-catalog-toolbar">
+      <label><Search size={14} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索资产名" aria-label="搜索资产名" /></label>
+      <nav aria-label="资产类型筛选">{filters.map((item) => <button type="button" key={item.id} className={filter === item.id ? "active" : ""} onClick={() => setFilter(item.id)}>{item.label}<b>{item.count}</b></button>)}</nav>
+    </div>
+    {!visibleDefinitions.length ? <div className="asset-catalog-empty"><ImagePlus size={22} /><strong>{definitions.length ? "当前筛选没有资产" : "还没有项目资产"}</strong><p>{definitions.length ? "换一个类型或搜索词。" : "先到“生成与清单”导入剧本或拆镜提示词。"}</p></div> : <div className="asset-family-shelves">
+      {visibleDefinitions.map((definition) => {
+        const definitionVariants = matchingVariants.filter((variant) => variant.assetId === definition.id);
+        if (definition.kind === "scene") {
+          const orderedSceneVariants = [...definitionVariants].sort((left, right) => {
+            const leftPeriod = left.sceneProfile?.lightPeriod ?? "base";
+            const rightPeriod = right.sceneProfile?.lightPeriod ?? "base";
+            const leftView = left.sceneProfile?.viewRole ?? "front";
+            const rightView = right.sceneProfile?.viewRole ?? "front";
+            return scenePeriodOrder[leftPeriod] - scenePeriodOrder[rightPeriod] || sceneViewOrder[leftView] - sceneViewOrder[rightView] || left.label.localeCompare(right.label, "zh-CN");
+          });
+          return <article className="asset-family-shelf scene-family-shelf" key={definition.id}>
+            <header><span>{typeLabel(definition)}</span><strong>{definition.canonicalName}</strong><small>{orderedSceneVariants.length} 张 · 正反与时段同一行</small></header>
+            <div className="asset-family-rail scene-family-rail">{orderedSceneVariants.map((variant) => renderVariantCard(variant, definition))}</div>
+          </article>;
+        }
+        const orderedVariants = [...definitionVariants].sort((left, right) => variantDisplayOrder[left.variantType] - variantDisplayOrder[right.variantType] || left.label.localeCompare(right.label, "zh-CN"));
+        const role = definition.displayRole ?? (definition.tier === "hero" ? "lead" : "supporting");
+        return <article className="asset-family-shelf" key={definition.id}>
+          <header><span>{definition.kind === "character_individual" ? characterDisplayRoleLabel[role] : typeLabel(definition)}</span><strong>{definition.canonicalName}</strong><small>{orderedVariants.filter((item) => item.status === "ready").length}/{orderedVariants.length} 图就绪</small></header>
+          <div className="asset-family-rail">{orderedVariants.map((variant) => renderVariantCard(variant, definition))}</div>
+        </article>;
+      })}
+    </div>}
+    <footer><FolderOpen size={12} /><span title={project.rootPath}>事实源保存在项目资料库，页面只管理索引与当前版本。</span></footer>
+  </section>;
+}
 
 const storyboardKindName: Record<StoryboardAssetKind, string> = {
   character: "人物",
@@ -136,28 +573,21 @@ const storyboardKindName: Record<StoryboardAssetKind, string> = {
 
 const manualStoryboardOptions = [
   {
-    kind: "character_staging",
-    label: "角色站位图",
-    shortLabel: "站位图",
-    description: "单幅广角，锁定人物左右、前后、轴线与持物",
-    placeholderCount: 1,
-  },
-  {
-    kind: "white_model",
-    label: "白膜故事板",
-    shortLabel: "白膜",
-    description: "八格灰白预演，验证空间、尺度、遮挡与接触",
+    kind: "eight_panel",
+    label: "八宫格分镜图",
+    shortLabel: "八宫格",
+    description: "每段 Shot 一张 4×2 八宫格，锁定动作节拍与镜头连续性",
     placeholderCount: 8,
   },
   {
     kind: "line_art",
     label: "线稿故事板",
     shortLabel: "线稿",
-    description: "九格铅笔分镜，强调节拍、表演、镜头与中文标注",
+    description: "每段 Shot 一张九格铅笔导演板，强调节拍、表演、镜头与中文标注",
     placeholderCount: 9,
   },
 ] as const satisfies ReadonlyArray<{
-  kind: Exclude<StoryboardReferenceKind, "eight_panel">;
+  kind: "eight_panel" | "line_art";
   label: string;
   shortLabel: string;
   description: string;
@@ -167,16 +597,18 @@ const manualStoryboardOptions = [
 function shotVisualReferenceLabel(
   shot: Pick<StoryboardShot, "breakdownMode" | "referenceKind">,
 ) {
-  if (shot.referenceKind === "white_model") return "白膜故事板";
   if (shot.referenceKind === "line_art") return "线稿故事板";
-  return shot.breakdownMode === "30s" ? "角色站位图" : "八宫格";
+  if (shot.referenceKind === "eight_panel") return "八宫格分镜图";
+  if (shot.referenceKind === "character_staging") return "角色站位图";
+  return shot.breakdownMode === "30s" ? "角色站位图" : "八宫格分镜图";
 }
 
 function shotVisualReferencePlaceholderCount(
   shot: Pick<StoryboardShot, "breakdownMode" | "referenceKind">,
 ) {
   if (shot.referenceKind === "line_art") return 9;
-  if (shot.referenceKind === "white_model") return 8;
+  if (shot.referenceKind === "eight_panel") return 8;
+  if (shot.referenceKind === "character_staging") return 1;
   if (shot.breakdownMode === "30s") return 1;
   return 8;
 }
@@ -190,30 +622,6 @@ function storyboardDeliveryQuery(
   return `?${query.toString()}`;
 }
 
-const roughCutStatusMeta: Record<RoughCutBatchStatus, string> = {
-  waiting: "等待素材",
-  analyzing: "分析中",
-  building: "生成中",
-  preview_ready: "待测试确认",
-  installed: "已安装",
-  paused_external_edit: "人工改动已暂停",
-  locked: "已锁定人工版",
-  failed: "生成失败",
-};
-
-const subtitleEraseStatusMeta: Record<SubtitleEraseJobStatus, string> = {
-  pending_detection: "待检测", detecting: "检测字幕中", no_subtitles: "无字幕",
-  awaiting_confirmation: "待确认积分", needs_review: "需人工判断",
-  waiting_login: "等待登录", uploading: "上传中", processing: "擦除中",
-  downloading: "下载中", needs_reconcile: "需核对网站", completed: "已擦除", failed: "失败",
-};
-
-const captionStatusMeta: Record<CaptionJobStatus, string> = {
-  queued: "等待 Codex", recognizing: "剪映识别中", auditing: "按剧本校对中",
-  needs_manual: "需要处理", ready: "校对完成", applied: "已写入草稿",
-  verified: "播放复检通过", failed: "执行失败",
-};
-
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   const controller = new AbortController();
@@ -221,6 +629,10 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(`${API}${path}`, {
       ...init,
+      // Writing and generation status is polled from the local core. Browser
+      // cache reuse can otherwise keep a completed callback looking like the
+      // older failed/empty state after a core restart or manual recovery.
+      cache: init?.cache ?? "no-store",
       headers: requestHeaders(init),
       signal: controller.signal,
     });
@@ -361,6 +773,7 @@ type WritingStatus = "queued" | "running" | "validating" | "approved" | "failed"
 
 type WritingArtifactView = {
   id: string;
+  version?: number;
   kind?: string;
   scopeKey?: string;
   status?: WritingStatus;
@@ -375,6 +788,8 @@ type WritingRunView = {
   errorMessage?: string;
   progressMessage?: string | null;
   expectedSchema?: Record<string, unknown>;
+  inputArtifactIds?: string[];
+  estimatedShotCount?: number | null;
   createdAt?: string;
 };
 
@@ -382,6 +797,7 @@ type WritingSummary = {
   sourceDocuments?: Array<Record<string, unknown>>;
   artifacts?: WritingArtifactView[];
   runs?: WritingRunView[];
+  episodes?: EpisodeWritingState[];
 };
 
 type BreakdownRemakeDraft = {
@@ -390,9 +806,43 @@ type BreakdownRemakeDraft = {
   scopeKey: string;
   episodeNumbers: number[];
   originalCounts: Record<number, number>;
+  minimumCounts: Record<number, number>;
+  maximumCounts: Record<number, number>;
   targetCounts: Record<number, number>;
+  countMode: "adaptive" | "exact";
   note: string;
 };
+
+type BreakdownEpisodeEditor = {
+  sourceArtifact: WritingArtifactView;
+  breakdownArtifact: WritingArtifactView;
+  episodeNumber: number;
+  text: string;
+  savedText: string;
+  feedback: string;
+  activeShotNumber: number | null;
+};
+
+type BreakdownShotAnchor = {
+  shotNumber: number;
+  start: number;
+  end: number;
+  heading: string;
+};
+
+function breakdownShotAnchors(text: string): BreakdownShotAnchor[] {
+  const anchors: BreakdownShotAnchor[] = [];
+  const seen = new Set<number>();
+  const headingPattern = /^(?:场景[^\r\n]*?\s+)?shot\s*0*(\d{1,3})\b[^\r\n]*$/gim;
+  for (const match of text.matchAll(headingPattern)) {
+    const shotNumber = Number(match[1]);
+    const start = match.index ?? 0;
+    if (!Number.isInteger(shotNumber) || seen.has(shotNumber)) continue;
+    seen.add(shotNumber);
+    anchors.push({ shotNumber, start, end: start + match[0].length, heading: match[0].trim() });
+  }
+  return anchors.sort((left, right) => left.start - right.start);
+}
 
 function recordText(record: Record<string, unknown> | undefined, ...keys: string[]) {
   for (const key of keys) {
@@ -402,379 +852,616 @@ function recordText(record: Record<string, unknown> | undefined, ...keys: string
   return "";
 }
 
-function ReviewInlineText({ text }: { text: string }) {
-  return <>{text.split(/(\*\*[^*]+\*\*)/g).filter(Boolean).map((part, index) =>
-    part.startsWith("**") && part.endsWith("**")
-      ? <strong key={index}>{part.slice(2, -2)}</strong>
-      : <span key={index}>{part}</span>,
-  )}</>;
-}
-
-function HumanReviewDocument({ text, compactHeader = false }: { text: string; compactHeader?: boolean }) {
-  const sourceLines = text.split(/\r?\n/);
-  const hiddenTitleIndex = compactHeader ? sourceLines.findIndex((line) => line.trim().startsWith("# ")) : -1;
-  return <div className="human-review-document">{sourceLines.map((raw, index) => {
-    const line = raw.trim();
-    if (compactHeader && (index === hiddenTitleIndex || /^- 抽取原文：/.test(line))) return null;
-    if (!line) return <div className="human-review-space" key={index} />;
-    if (line.startsWith("### ")) return <h5 key={index}><ReviewInlineText text={line.slice(4)} /></h5>;
-    if (line.startsWith("## ")) return <h4 key={index}><ReviewInlineText text={line.slice(3)} /></h4>;
-    if (line.startsWith("# ")) return <h3 key={index}><ReviewInlineText text={line.slice(2)} /></h3>;
-    if (line.startsWith("- ")) return <p className="human-review-bullet" key={index}><ReviewInlineText text={line.slice(2)} /></p>;
-    if (line.startsWith("> ")) return <p className="human-review-quote" key={index}><ReviewInlineText text={line.slice(2)} /></p>;
-    const card = line.match(/^【([^】]+)】(.*)$/);
-    if (card) return <p className="human-review-card-line" key={index}><strong>{card[1]}</strong><span><ReviewInlineText text={card[2]} /></span></p>;
-    return <p key={index}><ReviewInlineText text={line} /></p>;
-  })}</div>;
-}
-
-type InspirationFormat = "ultrashort" | "short" | "feature" | "series";
-type InspirationStageKey = "concept" | "synopsis" | "characters" | "world" | "structure" | "scenes" | "screenplay" | "doctor";
-type DirectorStageKey = "tone" | "rhythm" | "revision" | "storyboard" | "delivery";
-type InspirationPhase = "screenwriting" | "directing";
-type InspirationProduction = {
-  aspectRatio: "9:16" | "16:9" | "1:1";
-  visualMedium: "2D漫剧" | "3D动画" | "写实影像" | "定格拼贴";
-  clipDurationSeconds: 5 | 10 | 15;
-  productionLevel: "lean" | "standard" | "premium";
-  dialogueMode: "dialogue" | "voiceover" | "minimal";
-};
-type InspirationSessionView = {
+type SeriesDownloadJob = {
   id: string;
-  projectId: string;
-  idea: string;
-  format: InspirationFormat;
-  genre: string;
-  tone: string;
-  audience: string;
-  durationMinutes: number | null;
-  episodeCount: number | null;
-  production: InspirationProduction;
-  phase: InspirationPhase;
-  currentStageIndex: number;
-  directorStageIndex: number | null;
-  status: "running" | "awaiting_review" | "complete" | "failed";
-  outputs: Array<{
-    stage: InspirationStageKey;
-    title: string;
-    logline: string;
-    content: string;
-    selfCheck: string[];
-    nextQuestion: string;
-    createdAt: string;
-  }>;
-  directorOutputs: Array<{
-    stage: DirectorStageKey;
-    title: string;
-    summary: string;
-    content: string;
-    selfCheck: string[];
-    nextQuestion: string;
-    shots: Array<{ shotNumber: string; durationSeconds: number }>;
-    createdAt: string;
-  }>;
-  delivery: null | {
-    workbookFilename: string;
-    packageFilename: string;
-    previewFilename: string;
-    createdAt: string;
-  };
-  standaloneProject: boolean;
-  errorMessage: string | null;
+  input: string;
+  outputDir: string;
+  threads: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  progressCurrent: number;
+  progressTotal: number;
+  successCount: number;
+  failedCount: number;
+  series: Array<{ title: string; episodeCount: number }>;
+  log: string;
+  error: string | null;
   createdAt: string;
   updatedAt: string;
+  completedAt: string | null;
 };
 
-const inspirationStages: Array<{ key: InspirationStageKey; label: string }> = [
-  { key: "concept", label: "破题" },
-  { key: "synopsis", label: "梗概" },
-  { key: "characters", label: "人物" },
-  { key: "world", label: "世界" },
-  { key: "structure", label: "结构" },
-  { key: "scenes", label: "场景" },
-  { key: "screenplay", label: "剧本" },
-  { key: "doctor", label: "定稿" },
-];
-
-const directorStages: Array<{ key: DirectorStageKey; label: string }> = [
-  { key: "tone", label: "定调" },
-  { key: "rhythm", label: "节奏" },
-  { key: "revision", label: "微调" },
-  { key: "storyboard", label: "分镜" },
-  { key: "delivery", label: "交付" },
-];
-
-const inspirationFormatMeta: Record<InspirationFormat, { label: string; copy: string; duration: number | null }> = {
-  ultrashort: { label: "概念超短片", copy: "1–3 分钟 · 强概念与视听翻转", duration: 2 },
-  short: { label: "叙事短片", copy: "5–10 分钟 · 完整起承转合", duration: 8 },
-  feature: { label: "电影长片", copy: "约 90 分钟 · 完整人物弧光", duration: 90 },
-  series: { label: "多集漫剧", copy: "季度规划 · 首集完整成稿", duration: null },
-};
-
-function InspirationWorkbench({
-  project,
-  onProjectCreated,
-  onOpenProduction,
+function SeriesDownloaderPane({
   onToast,
+  onOpenKnowledge,
 }: {
-  project: Project;
-  onProjectCreated: (project: Project) => void;
-  onOpenProduction: () => void;
   onToast: (tone: "ok" | "error", text: string) => void;
+  onOpenKnowledge: () => void;
 }) {
-  const [sessions, setSessions] = useState<InspirationSessionView[]>([]);
+  const [jobs, setJobs] = useState<SeriesDownloadJob[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [showCreate, setShowCreate] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [viewedPhase, setViewedPhase] = useState<InspirationPhase>("screenwriting");
-  const [viewedStage, setViewedStage] = useState(0);
-  const [note, setNote] = useState("");
-  const migratingSessions = useRef(new Set<string>());
-  const [draft, setDraft] = useState({
-    idea: "",
-    format: "ultrashort" as InspirationFormat,
-    genre: "",
-    tone: "",
-    audience: "",
-    episodeCount: 12,
-    production: {
-      aspectRatio: "9:16",
-      visualMedium: "2D漫剧",
-      clipDurationSeconds: 5,
-      productionLevel: "standard",
-      dialogueMode: "dialogue",
-    } as InspirationProduction,
-  });
+  const [input, setInput] = useState("");
+  const [outputDir, setOutputDir] = useState("");
+  const [threads, setThreads] = useState(3);
+  const [confirmed, setConfirmed] = useState(false);
+  const [available, setAvailable] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const next = await api<InspirationSessionView[]>(`/api/inspiration/projects/${project.id}/sessions`);
-      setSessions(next);
-      setSelectedId((current) => current ?? next[0]?.id ?? null);
-      if (!selectedId && next[0]) {
-        setViewedPhase(next[0].phase);
-        setViewedStage(next[0].phase === "directing" ? next[0].directorStageIndex ?? 0 : next[0].currentStageIndex);
-      }
-      if (!next.length) setShowCreate(true);
+      const result = await api<{
+        available: boolean;
+        defaultOutputDir: string;
+        jobs: SeriesDownloadJob[];
+      }>("/api/series-downloads");
+      setAvailable(result.available);
+      setOutputDir((current) => current || result.defaultOutputDir);
+      setJobs(result.jobs);
+      setSelectedId((current) => current ?? result.jobs[0]?.id ?? null);
     } catch (error) {
-      onToast("error", error instanceof Error ? error.message : "灵感创作加载失败");
+      onToast("error", error instanceof Error ? error.message : "下载任务读取失败");
     }
-  }, [project.id, onToast, selectedId]);
+  }, [onToast]);
 
-  const hasRunningSession = sessions.some((session) => session.status === "running");
+  const hasRunningJob = jobs.some((job) => job.status === "running");
   useEffect(() => {
-    const initial = window.setTimeout(() => void refresh(), 0);
-    const interval = window.setInterval(() => {
-      if (hasRunningSession) void refresh();
-    }, 2500);
+    const initialRefresh = window.setTimeout(() => void refresh(), 0);
+    const interval = window.setInterval(() => void refresh(), hasRunningJob ? 1500 : 5000);
     return () => {
-      window.clearTimeout(initial);
+      window.clearTimeout(initialRefresh);
       window.clearInterval(interval);
     };
-  }, [refresh, hasRunningSession]);
+  }, [hasRunningJob, refresh]);
 
-  useEffect(() => {
-    const legacy = sessions.find((session) => !session.standaloneProject && session.status !== "running");
-    if (!legacy || migratingSessions.current.has(legacy.id)) return;
-    migratingSessions.current.add(legacy.id);
-    void api<{ project: Project; session: InspirationSessionView }>(`/api/inspiration/projects/${project.id}/sessions/${legacy.id}/detach`, { method: "POST" })
-      .then(({ project: detachedProject }) => {
-        onToast("ok", "这颗灵感已移入独立项目空间");
-        onProjectCreated(detachedProject);
-      })
-      .catch((error) => {
-        migratingSessions.current.delete(legacy.id);
-        onToast("error", error instanceof Error ? error.message : "灵感项目迁移失败");
-      });
-  }, [sessions, project.id, onProjectCreated, onToast]);
-
-  const current = sessions.find((session) => session.id === selectedId) ?? null;
-
-  const run = async (path: string, body: Record<string, unknown>, success: string) => {
-    setBusy(true);
+  const selected = jobs.find((job) => job.id === selectedId) ?? jobs[0] ?? null;
+  const chooseOutputDir = async () => {
+    setBusy("directory");
     try {
-      const next = await api<InspirationSessionView>(path, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-      setSelectedId(next.id);
-      setViewedPhase(next.phase);
-      setViewedStage(next.phase === "directing" ? next.directorStageIndex ?? 0 : next.currentStageIndex);
-      setShowCreate(false);
-      setNote("");
-      await refresh();
-      onToast("ok", success);
+      const result = await api<{ path: string | null }>("/api/system/choose-directory", { method: "POST" });
+      if (result.path) setOutputDir(result.path);
     } catch (error) {
-      onToast("error", error instanceof Error ? error.message : "操作失败");
+      onToast("error", error instanceof Error ? error.message : "目录选择失败");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
   const start = async (event: FormEvent) => {
     event.preventDefault();
-    if (draft.idea.trim().length < 2) {
-      onToast("error", "先写下一句话或一个故事想法");
+    if (!confirmed) {
+      onToast("error", "请先阅读并确认免责声明");
       return;
     }
-    const meta = inspirationFormatMeta[draft.format];
-    setBusy(true);
+    setBusy("start");
     try {
-      const created = await api<{ project: Project; session: InspirationSessionView }>("/api/inspiration/projects", {
+      const job = await api<SeriesDownloadJob>("/api/series-downloads", {
         method: "POST",
-        body: JSON.stringify({
-          sourceProjectId: project.id,
-          idea: draft.idea,
-          format: draft.format,
-          genre: draft.genre,
-          tone: draft.tone,
-          audience: draft.audience,
-          durationMinutes: meta.duration,
-          episodeCount: draft.format === "series" ? draft.episodeCount : null,
-          production: draft.production,
-        }),
+        body: JSON.stringify({ input, outputDir, threads, confirmed: true }),
       });
-      onProjectCreated(created.project);
-      onToast("ok", `已创建独立项目「${created.project.name}」，正在生成第一步`);
+      setJobs((current) => [job, ...current]);
+      setSelectedId(job.id);
+      onToast("ok", "已开始解析分享链接");
     } catch (error) {
-      onToast("error", error instanceof Error ? error.message : "灵感项目创建失败");
+      onToast("error", error instanceof Error ? error.message : "下载启动失败");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const isDirector = current ? current.format === "ultrashort" || current.format === "short" : false;
-  const activeIndex = current?.phase === "directing" ? current.directorStageIndex ?? 0 : current?.currentStageIndex ?? 0;
-  const activeStages = viewedPhase === "directing" ? directorStages : inspirationStages;
-  const output = viewedPhase === "directing"
-    ? current?.directorOutputs.find((item) => item.stage === directorStages[viewedStage]?.key)
-    : current?.outputs.find((item) => item.stage === inspirationStages[viewedStage]?.key);
-  const currentOutput = current?.phase === "directing"
-    ? current.directorOutputs.find((item) => item.stage === directorStages[current.directorStageIndex ?? 0]?.key)
-    : current?.outputs.find((item) => item.stage === inspirationStages[current.currentStageIndex]?.key);
-  const atScreenwritingFinal = current?.phase === "screenwriting" && current.currentStageIndex === inspirationStages.length - 1;
-  const atDirectorStoryboard = current?.phase === "directing" && current.directorStageIndex === 3;
-  const nextActionLabel = atScreenwritingFinal && isDirector ? "进入导演阶段" : atScreenwritingFinal ? "确认定稿" : atDirectorStoryboard ? "生成交付表格" : "通过，下一步";
+  const cancel = async (job: SeriesDownloadJob) => {
+    setBusy(`cancel-${job.id}`);
+    try {
+      const next = await api<SeriesDownloadJob>(`/api/series-downloads/${job.id}/cancel`, { method: "POST" });
+      setJobs((current) => current.map((item) => item.id === next.id ? next : item));
+      onToast("ok", "下载已中止，已完成的剧集会保留");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "中止失败");
+    } finally {
+      setBusy(null);
+    }
+  };
 
-  return (
-    <div className="inspiration-workbench">
-      <section className="inspiration-hero">
-        <div>
-          <span className="writing-kicker"><Lightbulb size={14} /> 灵感漫剧 · IDEA TO SCREENPLAY</span>
-          <h2>一句话，长成一部能生成、能剪辑的短片</h2>
-          <p>每颗灵感都会创建一个独立项目空间。概念超短片与叙事短片完成八步编剧后，再进入完整五步导演交付。</p>
+  const statusLabel = (job: SeriesDownloadJob) => job.status === "running"
+    ? "下载中"
+    : job.status === "completed"
+      ? "已完成"
+      : job.status === "cancelled"
+        ? "已中止"
+        : "失败";
+
+  return <div className="download-workbench">
+    <section className="download-hero">
+      <div>
+        <span className="writing-kicker"><Download size={14} /> 漫剧下载 · SERIES DOWNLOADER</span>
+        <h2>粘贴分享链接，一次保存全部剧集</h2>
+        <p>支持短链接、电脑端长链接与多链接批量处理；已存在的集数会自动跳过，中断后可继续补齐。</p>
+      </div>
+      <div className="download-hero-stat"><strong>{jobs.filter((job) => job.status === "completed").length}</strong><span>已完成任务</span></div>
+    </section>
+
+    <div className="download-layout">
+      <aside className="download-history">
+        <div className="download-history-head"><span>下载记录</span><b>{jobs.length}</b></div>
+        {jobs.map((job) => <button key={job.id} type="button" className={job.id === selected?.id ? "active" : ""} onClick={() => setSelectedId(job.id)}>
+          <span className={`download-history-icon status-${job.status}`}>{job.status === "running" ? <LoaderCircle className="spin" size={14} /> : job.status === "completed" ? <Check size={14} /> : <XCircle size={14} />}</span>
+          <span><strong>{job.series.map((item) => item.title).join("、") || "正在解析剧名"}</strong><small>{statusLabel(job)} · {new Date(job.createdAt).toLocaleString("zh-CN", { hour12: false })}</small></span>
+        </button>)}
+        {!jobs.length && <p>还没有下载记录。提交后的解析和下载进度会显示在这里。</p>}
+      </aside>
+
+      <div className="download-main">
+        <form className="download-form" onSubmit={start}>
+          <div className="section-title"><div><p className="eyebrow">新建下载</p><h3>分享链接</h3></div><span className={`status-badge ${available ? "status-success" : "status-error"}`}>{available ? "下载组件已就绪" : "下载组件缺失"}</span></div>
+          <label className="download-link-label">
+            <textarea value={input} onChange={(event) => setInput(event.target.value)} rows={5} maxLength={20000} placeholder={"粘贴分享链接或包含链接的整段文字\n多部剧可每行一个链接"} />
+            <small>{input.length} / 20000</small>
+          </label>
+          <div className="download-options">
+            <label>保存目录<div className="path-input"><input value={outputDir} onChange={(event) => setOutputDir(event.target.value)} /><button type="button" disabled={busy === "directory"} onClick={() => void chooseOutputDir()}>{busy === "directory" ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />} 选择</button></div></label>
+            <label>并发线程<input type="number" min={1} max={20} value={threads} onChange={(event) => setThreads(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} /></label>
+          </div>
+          <label className="download-disclaimer">
+            <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+            <span><strong>我已阅读并确认免责声明</strong><small>本功能仅供学习研究使用，请勿用于任何非法用途。非法使用造成的一切后果由使用者承担。</small></span>
+          </label>
+          <div className="download-submit-row">
+            <small>文件将保存为：保存目录 / 剧名 / 第N集.mp4</small>
+            <button className="primary-button" type="submit" disabled={!available || !input.trim() || !outputDir.trim() || !confirmed || busy === "start"}>{busy === "start" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} 开始下载</button>
+          </div>
+        </form>
+
+        {selected && <section className="download-progress-card">
+          <header><div><p className="eyebrow">任务进度</p><h3>{selected.series.map((item) => item.title).join("、") || "正在解析分享页"}</h3></div><span className={`status-badge status-${selected.status === "completed" ? "success" : selected.status === "running" ? "warning" : "error"}`}>{statusLabel(selected)}</span></header>
+          <div className="download-metrics"><span><strong>{selected.progressCurrent}/{selected.progressTotal || "?"}</strong><small>已处理</small></span><span><strong>{selected.successCount || (selected.status === "completed" ? selected.progressCurrent : 0)}</strong><small>成功</small></span><span><strong>{selected.failedCount}</strong><small>失败</small></span><span><strong>{selected.threads}</strong><small>并发线程</small></span></div>
+          <div className="download-progress-track"><i style={{ width: `${selected.progressTotal ? Math.min(100, selected.progressCurrent / selected.progressTotal * 100) : 4}%` }} /></div>
+          <div className="download-destination"><FolderOpen size={14} /><span title={selected.outputDir}>{selected.outputDir}</span>{selected.status === "completed" && <button type="button" className="secondary-button" onClick={onOpenKnowledge}><Layers3 size={14} /> 配成案例</button>}{selected.status === "running" && <button type="button" className="secondary-button" disabled={busy === `cancel-${selected.id}`} onClick={() => void cancel(selected)}><XCircle size={14} /> 中止</button>}</div>
+          {selected.error && <div className="download-error"><AlertTriangle size={15} /> {formatSeriesToolMessage(selected.error)}</div>}
+          <details className="download-log" open={selected.status !== "completed"}><summary>运行日志</summary><pre>{formatSeriesToolMessage(selected.log) || "等待下载进程输出…"}</pre></details>
+        </section>}
+      </div>
+    </div>
+  </div>;
+}
+
+const analysisStatusLabel: Record<SeriesAnalysisJob["status"], string> = {
+  queued:"排队中", extracting:"提取证据", transcribing:"语音转写", analyzing:"技能拆解", validating:"格式校验",
+  completed:"已完成", partial:"部分完成", failed:"失败", cancelled:"已取消", interrupted:"已中断",
+};
+
+type LeleUiSettings={baseUrl:string;model:string;prompt:string;retryCount:number;configured:boolean;promptProfile?:"original"|"custom";customPrompt?:string;originalPrompt?:string};
+
+function SeriesAnalysisPane({ onToast }: { onToast: (tone:"ok"|"error", text:string)=>void }) {
+  const [caps,setCaps]=useState<(SeriesAnalysisCapabilities & {defaultOutputDir:string})|null>(null);
+  const [jobs,setJobs]=useState<SeriesAnalysisJob[]>([]); const [selectedId,setSelectedId]=useState<string|null>(null);
+  const [mode,setMode]=useState<"quick"|"evidence">("quick");
+  const [sourceDir,setSourceDir]=useState(""); const [outputDirs,setOutputDirs]=useState({quick:"",evidence:""}); const [title,setTitle]=useState("");
+  const outputDir=outputDirs[mode] || (mode==="quick" ? sourceDir : caps?.defaultOutputDir ?? "");
+  const setOutputDir=(value:string)=>setOutputDirs(previous=>({...previous,[mode]:value}));
+  const [start,setStart]=useState(1); const [end,setEnd]=useState(1); const [confirmed,setConfirmed]=useState(false); const [busy,setBusy]=useState<string|null>(null);
+  const refresh=useCallback(async()=>{try{
+    const[c,j]=await Promise.all([api<SeriesAnalysisCapabilities & {defaultOutputDir:string}>("/api/series-analysis/capabilities"),api<{jobs:SeriesAnalysisJob[]}>("/api/series-analysis")]);
+    setCaps(c);setJobs(j.jobs);setSelectedId(v=>v??j.jobs[0]?.id??null);
+  }catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"解析任务读取失败");}},[onToast]);
+  const terminal=(status:SeriesAnalysisJob["status"])=>["completed","partial","failed","cancelled","interrupted"].includes(status);
+  const running=jobs.some(j=>!terminal(j.status));
+  useEffect(()=>{const initialRefresh=window.setTimeout(()=>void refresh(),0);const id=window.setInterval(()=>void refresh(),running?1500:5000);return()=>{window.clearTimeout(initialRefresh);window.clearInterval(id);};},[refresh,running]);
+  const choose=async(kind:"source"|"output")=>{setBusy(kind);try{
+    const r=await api<{path:string|null}>("/api/system/choose-directory",{method:"POST"});
+    if(r.path){if(kind==="source"){
+      setSourceDir(r.path);const inspect=await api<{title:string;episodeStart:number|null;episodeEnd:number|null}>("/api/series-analysis/inspect",{method:"POST",body:JSON.stringify({sourceDir:r.path})});
+      setTitle(inspect.title);setStart(inspect.episodeStart??1);setEnd(inspect.episodeEnd??1);
+    }else setOutputDir(r.path);}
+  }catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"目录读取失败");}finally{setBusy(null);}};
+  const modeName=(engine:SeriesAnalysisJob["engine"])=>engine==="evidence"?"资料库证据解析":engine==="quick"?"快速提取剧本":"历史全模态解析";
+  const register=(job:SeriesAnalysisJob)=>{setJobs(v=>[job,...v]);setSelectedId(job.id);};
+  const create=async(e:FormEvent)=>{e.preventDefault();if(!confirmed)return onToast("error","请确认你有权分析这些本机视频");setBusy("start");try{
+    const job=await api<SeriesAnalysisJob>("/api/series-analysis",{method:"POST",body:JSON.stringify({engine:mode,analysisDepth:"deep",sourceDir,outputDir,title,episodeStart:start,episodeEnd:end,rightsConfirmed:true})});
+    register(job);onToast("ok",`已加入${modeName(mode)}队列`);
+  }catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"解析任务创建失败");}finally{setBusy(null);}};
+  const action=async(job:SeriesAnalysisJob,kind:"cancel"|"retry")=>{setBusy(`${kind}-${job.id}`);try{
+    const next=await api<SeriesAnalysisJob>(`/api/series-analysis/${job.id}/${kind}`,{method:"POST"});
+    if(kind==="retry")register(next);else setJobs(v=>v.map(x=>x.id===next.id?next:x));
+    onToast("ok",kind==="retry"?"已创建重试任务，优先复用有效结果":"任务已取消");
+  }catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"任务操作失败");}finally{setBusy(null);}};
+  const verify=async(job:SeriesAnalysisJob)=>{setBusy(`verify-${job.id}`);try{
+    const next=await api<SeriesAnalysisJob>("/api/series-analysis",{method:"POST",body:JSON.stringify({
+      engine:"evidence",candidateJobId:job.id,sourceDir:job.sourceDir,outputDir:`${job.outputDir}/.analysis/证据解析`,
+      title:job.title,episodeStart:job.episodeStart,episodeEnd:job.episodeEnd,analysisDepth:"deep",rightsConfirmed:true,
+    })});
+    register(next);onToast("ok","已启动Codex证据解析，不追加百炼请求");
+  }catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"证据解析创建失败");}finally{setBusy(null);}};
+  const open=async(path:string,reveal=false)=>{try{await api(`/api/series-analysis/${reveal?"reveal":"open"}`,{method:"POST",body:JSON.stringify({path})});}catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"结果文件打开失败");}};
+  const selected=jobs.find(j=>j.id===selectedId)??jobs[0]??null;
+  const supported=caps?.analysisModesVersion==="two-tier-v1";
+  const quickReady=!!caps&&supported&&caps.ffmpeg&&caps.ffprobe&&caps.lele.configured;
+  const evidenceReady=!!caps&&supported&&caps.ffmpeg&&caps.ffprobe&&caps.externalTranscriptRequired&&caps.codex&&caps.skills.breakdown&&caps.skills.screenplay;
+  const ready=mode==="quick"?quickReady:evidenceReady;
+  const selectedQuick=selected?.engine!=="evidence";
+  const combined=selected?.outputFiles.find(path=>path.endsWith(selectedQuick?"合并剧本.txt":"完整还原剧本.md"))??(selectedQuick?selected?.outputFiles.find(path=>path.endsWith("部分提取剧本.txt")):undefined);
+  const readiness=!caps?"正在读取解析组件":!supported?"两档解析需要更新并重启本机核心":ready?`${modeName(mode)}已就绪`:mode==="quick"?"请配置百炼API与FFmpeg":"请检查Codex、外部SRT字幕、FFmpeg及证据技能";
+  return <div className="download-workbench analysis-workbench">
+    <section className="download-hero analysis-hero"><div><span className="writing-kicker"><FileText size={14}/> 剧本解析 · MULTIMODAL VIDEO TO SCRIPT</span><h2>提取正文，或继续核验证据</h2><p>只有视频提取调用阿里云百炼指定模型。资料库证据解析使用 Codex 与本机工具；不会把快速稿自动当成已校验资料。</p></div><div className="download-hero-stat"><strong>{jobs.filter(j=>j.status==="completed").length}</strong><span>已完成任务</span></div></section>
+    <div className="analysis-mode-options" role="radiogroup" aria-label="解析档位">
+      <button type="button" role="radio" aria-checked={mode==="quick"} className={mode==="quick"?"active":""} onClick={()=>setMode("quick")}><FileText size={20}/><span><strong>快速提取剧本</strong><small>百炼 · qwen3.5-omni-flash · {caps?.lele.promptProfile==="original"?"原版完整提示词":caps?.lele.promptProfile==="custom"?"自定义提示词":"等待核心版本确认"}</small><p>最长300秒 / 6MB · 两路并发；原样保存模型正文，不改对白、不删字幕，不追加身份审计或格式化请求。</p></span></button>
+      <button type="button" role="radio" aria-checked={mode==="evidence"} className={mode==="evidence"?"active":""} onClick={()=>setMode("evidence")}><ShieldCheck size={20}/><span><strong>资料库证据解析</strong><small>Codex · 外部SRT · FFmpeg</small><p>同名SRT、抽帧、时间码与逐行出处校验；缺少字幕时明确阻断，不隐式调用本地语音模型。</p></span></button>
+    </div>
+    <section className="analysis-capabilities"><ShieldCheck size={17}/><span><strong>{readiness}</strong><small>{mode==="quick"?"正文提取完成 ≠ 证据通过；模型API仅在系统设置中管理":"可直接分析本机视频，也可从下方提取记录继续；候选稿不是事实依据"}</small></span></section>
+    <div className="download-layout"><aside className="download-history"><div className="download-history-head"><span>解析记录</span><b>{jobs.length}</b></div>
+      {jobs.map(job=><button key={job.id} type="button" className={job.id===selected?.id?"active":""} onClick={()=>setSelectedId(job.id)}><span className={`download-history-icon status-${job.status}`}>{!terminal(job.status)?<LoaderCircle className="spin" size={14}/>:job.status==="completed"?<Check size={14}/>:<FileText size={14}/>}</span><span><strong>{job.title}</strong><small>{modeName(job.engine)} · {analysisStatusLabel[job.status]} · {job.progressCurrent}/{job.progressTotal}</small></span></button>)}
+      {!jobs.length&&<p>选择已下载视频目录，提取与证据解析分别保留记录。</p>}</aside>
+      <div className="download-main"><form className="download-form analysis-form" onSubmit={create}><div className="section-title"><div><p className="eyebrow">新建 · {modeName(mode)}</p><h3>视频与集数范围</h3></div><span className={`status-badge ${ready?"status-success":"status-warning"}`}>{ready?"可开始":!caps?"读取中":"待就绪"}</span></div>
+        <div className="analysis-fields"><label>漫剧视频目录<div className="path-input"><input value={sourceDir} onChange={e=>setSourceDir(e.target.value)} placeholder="包含 第1集.mp4、第2集.mp4…"/><button type="button" onClick={()=>void choose("source")}><FolderOpen size={14}/>选择</button></div></label><label>输出目录<div className="path-input"><input value={outputDir} onChange={e=>setOutputDir(e.target.value)}/><button type="button" onClick={()=>void choose("output")}><FolderOpen size={14}/>选择</button></div>{mode==="quick"&&<button type="button" className="secondary-button" disabled={!sourceDir} onClick={()=>setOutputDir("")}>与视频同目录（默认）</button>}</label><label>剧名<input value={title} onChange={e=>setTitle(e.target.value)}/></label><div className="analysis-range"><label>起始集<input type="number" min={1} value={start} onChange={e=>setStart(Number(e.target.value)||1)}/></label><label>结束集<input type="number" min={start} value={end} onChange={e=>setEnd(Number(e.target.value)||start)}/></label></div></div>
+        <label className="download-disclaimer"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/><span><strong>我确认拥有分析这些视频的合法权利</strong><small>只处理可合法访问的本机内容；不复制为其他项目的剧情或台词。</small></span></label>
+        <div className="download-submit-row"><small>{mode==="quick"?"默认与视频同名同目录；完整提示词、模型原文和用量回执保存在隐藏目录 .analysis。已有TXT只复用，不会自动重提或升级为新版。":"按集保存拆解、还原剧本和逐行来源；失败保留复核原因，不追加百炼调用。合并稿可能只含已完成集。"}</small><button className="primary-button" type="submit" disabled={!ready||!sourceDir||!outputDir||!title||!confirmed||!!busy}>{busy==="start"?<LoaderCircle className="spin" size={15}/>:mode==="quick"?<FileText size={15}/>:<ShieldCheck size={15}/>} {mode==="quick"?"开始快速提取剧本":"开始资料库证据解析"}</button></div>
+      </form>
+      {selected&&<section className="download-progress-card"><header><div><p className="eyebrow">任务进度 · {modeName(selected.engine)}</p><h3>{selected.title} · 第{selected.episodeStart}—{selected.episodeEnd}集</h3></div><span className="status-badge status-warning">{analysisStatusLabel[selected.status]}</span></header>
+        <div className="download-metrics"><span><strong>{selected.progressCurrent}/{selected.progressTotal}</strong><small>已处理</small></span><span><strong>{selected.episodes.filter(e=>e.status==="completed").length}</strong><small>{selectedQuick?"提取完成 · 未核证":"证据通过"}</small></span><span><strong>{selected.episodes.filter(e=>e.status==="failed").length}</strong><small>失败待重试</small></span><span><strong>{selectedQuick?"百炼":"Codex"}</strong><small>{selectedQuick?"视频提取":"证据分析"}</small></span></div>
+        <div className="download-progress-track"><i style={{width:`${selected.progressTotal?selected.progressCurrent/selected.progressTotal*100:2}%`}}/></div>
+        <div className="download-destination"><FolderOpen size={14}/><span>{selected.outputDir}</span>{combined&&<button type="button" className="secondary-button" onClick={()=>void open(combined)}><FileText size={14}/>合并稿</button>}
+          {!terminal(selected.status)&&<button type="button" className="secondary-button" disabled={!!busy} onClick={()=>void action(selected,"cancel")}><XCircle size={14}/>取消</button>}
+          {["partial","failed","cancelled","interrupted"].includes(selected.status)&&<button type="button" className="secondary-button" disabled={!!busy||!supported} onClick={()=>void action(selected,"retry")}><RefreshCw size={14}/>重试未完成项</button>}
+          {selectedQuick&&terminal(selected.status)&&selected.episodes.some(ep=>ep.screenplayPath)&&<button type="button" className="secondary-button" disabled={!!busy||!evidenceReady} onClick={()=>void verify(selected)}><ShieldCheck size={14}/>用此稿做证据解析（Codex）</button>}
         </div>
-        <button className="inspiration-new" type="button" onClick={() => setShowCreate(true)}>
-          <Plus size={16} /> 新建独立项目
-        </button>
-      </section>
+        {selected.error&&<div className="download-error"><AlertTriangle size={15}/>{formatSeriesToolMessage(selected.error)}</div>}
+        {selectedQuick&&selected.episodes.some(ep=>ep.screenplayPath&&(!ep.extractionProfile||ep.extractionProfile==="legacy"))&&<div className="download-error"><AlertTriangle size={15}/>包含历史快速稿：这些文件尚未按当前原版流程重提。升级组件不会改变旧稿；如需对照重提，请选少量集数并指定新目录，提交会产生百炼费用。</div>}
+        <div className="analysis-episodes">{selected.episodes.map(ep=><article key={ep.episode}><span>EP{String(ep.episode).padStart(3,"0")}</span><b>{analysisStatusLabel[ep.status]}</b>{ep.screenplayPath&&<><button type="button" onClick={()=>void open(ep.screenplayPath!)}><ExternalLink size={12}/>打开剧本</button><button type="button" onClick={()=>void open(ep.screenplayPath!,true)}><FolderOpen size={12}/>访达</button></>}{ep.provenancePath&&<button type="button" onClick={()=>void open(ep.provenancePath!)}><FileText size={12}/>{selectedQuick?"提取记录":"执行依据"}</button>}{ep.error&&<small title={formatSeriesToolMessage(ep.error)}>{formatSeriesToolMessage(ep.error)}</small>}</article>)}</div>
+        <details className="download-log" open={selected.status!=="completed"}><summary>{selectedQuick?"提取日志":"Codex证据日志"}</summary><pre>{formatSeriesToolMessage(selected.log)||"等待队列调度…"}</pre></details>
+      </section>}
+      </div>
+    </div>
+  </div>;
+}
 
-      <div className="inspiration-layout">
-        <aside className="inspiration-history">
-          <div className="inspiration-history-head"><span>创作记录</span><b>{sessions.length}</b></div>
-          {sessions.map((session) => (
-            <button key={session.id} type="button" className={session.id === selectedId && !showCreate ? "active" : ""} onClick={() => { setSelectedId(session.id); setViewedPhase(session.phase); setViewedStage(session.phase === "directing" ? session.directorStageIndex ?? 0 : session.currentStageIndex); setShowCreate(false); }}>
-              <span className={`inspiration-history-icon status-${session.status}`}><FileText size={14} /></span>
-              <span><strong>{session.outputs[0]?.title || session.idea}</strong><small>{inspirationFormatMeta[session.format].label} · {session.phase === "directing" ? directorStages[session.directorStageIndex ?? 0]?.label : inspirationStages[session.currentStageIndex]?.label}</small></span>
-            </button>
-          ))}
-          {!sessions.length && <p>你的第一颗故事种子，会保存在这里。</p>}
-          <footer>方法论改编自 @山音「山音超级编剧大师」与「山音超级导演大师」</footer>
-        </aside>
+function SeriesDownloadWorkbench({ onToast, onOpenKnowledge }: { onToast:(tone:"ok"|"error",text:string)=>void; onOpenKnowledge:()=>void }) {
+  const [tab,setTab]=useState<"download"|"analysis">("download");
+  return <div className="series-workbench"><div className="series-subtabs" role="tablist" aria-label="漫剧工具"><button type="button" className={tab==="download"?"active":""} onClick={()=>setTab("download")}><Download size={14}/>漫剧下载</button><button type="button" className={tab==="analysis"?"active":""} onClick={()=>setTab("analysis")}><FileText size={14}/>剧本解析</button></div>{tab==="download"?<SeriesDownloaderPane onToast={onToast} onOpenKnowledge={onOpenKnowledge}/>:<SeriesAnalysisPane onToast={onToast}/>}</div>;
+}
 
-        <section className="inspiration-main">
-          {showCreate || !current ? (
-            <form className="inspiration-form" onSubmit={start}>
-              <div className="section-title"><div><p className="eyebrow">从故事种子开始</p><h3>你脑海里闪过了什么？</h3></div></div>
-              <label className="inspiration-idea-label">
-                <textarea autoFocus value={draft.idea} onChange={(event) => setDraft({ ...draft, idea: event.target.value })} placeholder="例如：一个失去声音的女孩，发现自己画出的拟声词会在现实中发生……" rows={5} />
-                <small>{draft.idea.length} / 5000</small>
-              </label>
-              <div className="inspiration-format-grid">
-                {(Object.entries(inspirationFormatMeta) as Array<[InspirationFormat, (typeof inspirationFormatMeta)[InspirationFormat]]>).map(([key, meta]) => (
-                  <button key={key} type="button" className={draft.format === key ? "active" : ""} onClick={() => setDraft({ ...draft, format: key })}>
-                    <span>{key === "ultrashort" ? "01" : key === "short" ? "02" : key === "feature" ? "03" : "04"}</span>
-                    <strong>{meta.label}</strong><small>{meta.copy}</small>
-                  </button>
-                ))}
-              </div>
-              <div className="inspiration-options">
-                <label>类型（可选）<input value={draft.genre} onChange={(event) => setDraft({ ...draft, genre: event.target.value })} placeholder="悬疑 / 奇幻 / 爱情" /></label>
-                <label>气质（可选）<input value={draft.tone} onChange={(event) => setDraft({ ...draft, tone: event.target.value })} placeholder="温暖、荒诞、冷峻…" /></label>
-                <label>目标观众（可选）<input value={draft.audience} onChange={(event) => setDraft({ ...draft, audience: event.target.value })} placeholder="年轻女性 / 亲子…" /></label>
-                {draft.format === "series" && <label>计划集数<input type="number" min={2} max={500} value={draft.episodeCount} onChange={(event) => setDraft({ ...draft, episodeCount: Number(event.target.value) })} /></label>}
-              </div>
-              {(draft.format === "ultrashort" || draft.format === "short") && <div className="inspiration-director-config">
-                <div><span className="writing-kicker"><Film size={13} /> AI 短片导演配置</span><small>这些约束会从编剧阶段开始生效，避免定稿后才发现无法稳定生成。</small></div>
-                <div className="inspiration-options">
-                  <label>画幅比例<select value={draft.production.aspectRatio} onChange={(event) => setDraft({ ...draft, production: { ...draft.production, aspectRatio: event.target.value as InspirationProduction["aspectRatio"] } })}><option>9:16</option><option>16:9</option><option>1:1</option></select></label>
-                  <label>影像媒介<select value={draft.production.visualMedium} onChange={(event) => setDraft({ ...draft, production: { ...draft.production, visualMedium: event.target.value as InspirationProduction["visualMedium"] } })}><option>2D漫剧</option><option>3D动画</option><option>写实影像</option><option>定格拼贴</option></select></label>
-                  <label>单切片上限<select value={draft.production.clipDurationSeconds} onChange={(event) => setDraft({ ...draft, production: { ...draft.production, clipDurationSeconds: Number(event.target.value) as 5 | 10 | 15 } })}><option value={5}>5 秒</option><option value={10}>10 秒</option><option value={15}>15 秒</option></select></label>
-                  <label>制作级别<select value={draft.production.productionLevel} onChange={(event) => setDraft({ ...draft, production: { ...draft.production, productionLevel: event.target.value as InspirationProduction["productionLevel"] } })}><option value="lean">精简</option><option value="standard">标准</option><option value="premium">精品</option></select></label>
-                  <label>声音模式<select value={draft.production.dialogueMode} onChange={(event) => setDraft({ ...draft, production: { ...draft.production, dialogueMode: event.target.value as InspirationProduction["dialogueMode"] } })}><option value="dialogue">对话为主</option><option value="voiceover">画外音为主</option><option value="minimal">少台词</option></select></label>
-                </div>
-              </div>}
-              <div className="inspiration-start-row">
-                <div><ShieldCheck size={15} /><span><strong>逐步创作</strong><small>{draft.format === "ultrashort" || draft.format === "short" ? "8 步编剧 + 5 步导演，逐步确认" : "生成后先给你看，确认方向再进入下一步"}</small></span></div>
-                <button className="primary-button" type="submit" disabled={busy || draft.idea.trim().length < 2}>
-                  {busy ? <LoaderCircle className="spin" size={16} /> : <Sparkles size={16} />} 开始创作
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="inspiration-session">
-              {isDirector && <div className="inspiration-phase-switch">
-                <button type="button" className={viewedPhase === "screenwriting" ? "active" : ""} onClick={() => { setViewedPhase("screenwriting"); setViewedStage(current.currentStageIndex); }}><PenLine size={14} /> 编剧 <b>{current.outputs.length}/8</b></button>
-                <ArrowRight size={13} />
-                <button type="button" disabled={current.phase === "screenwriting" && !current.directorOutputs.length} className={viewedPhase === "directing" ? "active" : ""} onClick={() => { setViewedPhase("directing"); setViewedStage(current.directorStageIndex ?? 0); }}><Film size={14} /> 导演 <b>{current.directorOutputs.length}/5</b></button>
-                <span>{current.production.aspectRatio} · {current.production.visualMedium} · {current.production.clipDurationSeconds}秒切片</span>
-              </div>}
-              <nav className={`inspiration-stage-nav ${viewedPhase === "directing" ? "director" : ""}`} aria-label="灵感漫剧创作阶段">
-                {activeStages.map((stage, index) => {
-                  const completed = viewedPhase === "directing"
-                    ? current.directorOutputs.some((item) => item.stage === stage.key)
-                    : current.outputs.some((item) => item.stage === stage.key);
-                  const phaseIsActive = current.phase === viewedPhase;
-                  const available = completed || (phaseIsActive && index === activeIndex);
-                  return <button key={stage.key} type="button" disabled={!available} className={viewedStage === index ? "active" : ""} onClick={() => setViewedStage(index)}><span>{String(index + 1).padStart(2, "0")}</span><strong>{stage.label}</strong><i className={completed ? "done" : current.status === "running" && phaseIsActive && index === activeIndex ? "working" : ""}>{completed ? <Check size={9} /> : null}</i></button>;
-                })}
-              </nav>
+type NovelCapabilities = {
+  install: { status: "idle" | "installing" | "ready" | "error"; message: string | null };
+  versions: { tomato: string; generic: string };
+  licenses: Array<{ component: string; license: string; source: string }>;
+  providers: NovelProvider[];
+  defaultOutputDir: string;
+};
 
-              {current.status === "running" && current.phase === viewedPhase && viewedStage === activeIndex ? (
-                <div className="inspiration-generating"><div className="brand-orbit"><Sparkles size={20} /></div><h3>{atDirectorStoryboard ? "正在生成九列分镜表" : `正在${current.phase === "directing" ? "导演" : "写"}「${activeStages[activeIndex].label}」`}</h3><p>{current.phase === "directing" ? "正在继承已确认的剧本与导演决策，并同时检查 AI 切片连续性。" : "本机 Codex 正在按已确认的上游内容继续创作。"}</p></div>
-              ) : current.status === "failed" && current.phase === viewedPhase && viewedStage === activeIndex ? (
-                <div className="inspiration-failed"><AlertTriangle size={22} /><div><strong>这一轮没有生成成功</strong><p>{current.errorMessage}</p></div><button className="secondary-button" disabled={busy} onClick={() => void run(`/api/inspiration/projects/${project.id}/sessions/${current.id}/revise`, { note: note || "保持已确认方向，重新生成当前阶段" }, "已经重新开始生成") }><RefreshCw size={14} /> 重新生成</button></div>
-              ) : output ? (
-                <article className="inspiration-output">
-                  <header><div><p className="eyebrow">{viewedPhase === "directing" ? "导演" : "编剧"} · {activeStages[viewedStage].label} · 第 {viewedStage + 1} 步</p><h2>{output.title}</h2><blockquote>{"logline" in output ? output.logline : output.summary}</blockquote></div><a className="secondary-button" href={`${API}/api/inspiration/projects/${project.id}/sessions/${current.id}/export`}><FileText size={14} /> 导出定稿</a></header>
-                  <HumanReviewDocument text={output.content} />
-                  {"shots" in output && output.shots.length > 0 && <div className="inspiration-shot-summary"><Layers3 size={15} /><strong>{output.shots.length} 个镜头</strong><span>总时长 {output.shots.reduce((sum, shot) => sum + shot.durationSeconds, 0).toFixed(1)} 秒 · 批准后生成 XLSX 与 AI 生成包</span></div>}
-                  <details className="inspiration-self-check"><summary><ShieldCheck size={13} /> 本轮自检已通过 {output.selfCheck.length} 项</summary>{output.selfCheck.map((item, index) => <p key={index}><Check size={11} /> {item}</p>)}</details>
-                </article>
-              ) : null}
+const novelStatusLabel: Record<NovelDownloadJob["status"], string> = {
+  queued: "排队中",
+  running: "下载中",
+  completed: "已完成",
+  partial: "部分完成",
+  failed: "失败",
+  cancelled: "已取消",
+  interrupted: "已中断",
+};
 
-              {current.phase === viewedPhase && viewedStage === activeIndex && current.status === "awaiting_review" && currentOutput && (
-                <div className="inspiration-review-bar">
-                  <div><strong>{current.phase === "directing" ? "导演决策对吗？" : "方向对吗？"}</strong><span>{currentOutput.nextQuestion}</span></div>
-                  <textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="有修改意见就写在这里；没问题可以直接进入下一步。" rows={2} />
-                  <div>
-                    <button className="secondary-button" disabled={busy || !note.trim()} onClick={() => void run(`/api/inspiration/projects/${project.id}/sessions/${current.id}/revise`, { note }, "已按你的意见重新生成当前步骤") }><RefreshCw size={14} /> 按意见修改</button>
-                    <button className="primary-button" disabled={busy} onClick={() => void run(`/api/inspiration/projects/${project.id}/sessions/${current.id}/advance`, { note }, atScreenwritingFinal && isDirector ? "编剧定稿已锁定，进入导演定调" : atScreenwritingFinal ? "创作已完成" : atDirectorStoryboard ? "导演交付包已生成" : "已进入下一步")}>{atScreenwritingFinal || atDirectorStoryboard ? <Check size={14} /> : <ArrowRight size={14} />}{nextActionLabel}</button>
-                  </div>
-                </div>
-              )}
+function NovelDownloadWorkbench({ onToast, onOpenKnowledge }: { onToast: (tone: "ok" | "error", text: string) => void; onOpenKnowledge:()=>void }) {
+  const [capabilities, setCapabilities] = useState<NovelCapabilities | null>(null);
+  const [provider, setProvider] = useState<NovelProviderId>("fanqie");
+  const [input, setInput] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<NovelSearchResult[]>([]);
+  const [preview, setPreview] = useState<NovelPreview | null>(null);
+  const [outputDir, setOutputDir] = useState("");
+  const [formats, setFormats] = useState<NovelDownloadFormat[]>(["txt"]);
+  const [customRange, setCustomRange] = useState(false);
+  const [rangeStart, setRangeStart] = useState(1);
+  const [rangeEnd, setRangeEnd] = useState(1);
+  const [confirmed, setConfirmed] = useState(false);
+  const [jobs, setJobs] = useState<NovelDownloadJob[]>([]);
+  const [library, setLibrary] = useState<NovelLibraryItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [providerHealth, setProviderHealth] = useState<Partial<Record<NovelProviderId, "ok" | "error">>>({});
+  const [busy, setBusy] = useState<string | null>(null);
 
-              {current.status === "complete" && <div className="inspiration-complete"><Check size={18} /><div><strong>{current.delivery ? "这部 AI 短片已完成导演交付" : "这颗灵感已经长成剧本"}</strong><small>{current.delivery ? `完整 8 步编剧 + 5 步导演，${current.directorOutputs.find((item) => item.stage === "storyboard")?.shots.length ?? 0} 个镜头已交付` : "完整八步创作全案与定稿已保存到项目目录 / 灵感漫剧"}</small></div><div className="inspiration-delivery-actions"><a className="secondary-button" href={`${API}/api/inspiration/projects/${project.id}/sessions/${current.id}/export`}><FileText size={14} /> 定稿</a>{current.delivery && <><a className="primary-button" href={`${API}/api/inspiration/projects/${project.id}/sessions/${current.id}/director/workbook`}><FileSpreadsheet size={14} /> 导演分镜</a><a className="secondary-button" href={`${API}/api/inspiration/projects/${project.id}/sessions/${current.id}/director/package`}><Database size={14} /> AI 生成包</a><button className="secondary-button" type="button" onClick={onOpenProduction}><MonitorPlay size={14} /> 进入生产</button></>}</div></div>}
-            </div>
-          )}
+  const refresh = useCallback(async () => {
+    try {
+      const [nextCapabilities, nextJobs, nextLibrary] = await Promise.all([
+        api<NovelCapabilities>("/api/novel-downloads/capabilities"),
+        api<{ jobs: NovelDownloadJob[] }>("/api/novel-downloads"),
+        api<{ items: NovelLibraryItem[] }>("/api/novel-library"),
+      ]);
+      setCapabilities(nextCapabilities);
+      setOutputDir((current) => current || nextCapabilities.defaultOutputDir);
+      setJobs(nextJobs.jobs);
+      setLibrary(nextLibrary.items);
+      setSelectedId((current) => current ?? nextJobs.jobs[0]?.id ?? null);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "小说下载状态读取失败");
+    }
+  }, [onToast]);
+
+  const hasActiveJob = jobs.some((job) => job.status === "queued" || job.status === "running");
+  useEffect(() => {
+    const initialRefresh = window.setTimeout(() => void refresh(), 0);
+    const interval = window.setInterval(() => void refresh(), hasActiveJob ? 1500 : 6000);
+    return () => {
+      window.clearTimeout(initialRefresh);
+      window.clearInterval(interval);
+    };
+  }, [hasActiveJob, refresh]);
+
+  const selectedProvider = capabilities?.providers.find((item) => item.id === provider) ?? null;
+  const selectedJob = jobs.find((job) => job.id === selectedId) ?? jobs[0] ?? null;
+  const coverSrc = (value: string | null) => value?.startsWith("/") ? `${API}${value}` : value ?? undefined;
+
+  const install = async () => {
+    setBusy("install");
+    try {
+      await api("/api/novel-downloads/install", { method: "POST" });
+      await refresh();
+      onToast("ok", "小说下载组件安装完成");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "组件安装失败");
+    } finally { setBusy(null); }
+  };
+
+  const chooseOutputDir = async () => {
+    setBusy("directory");
+    try {
+      const result = await api<{ path: string | null }>("/api/system/choose-directory", { method: "POST" });
+      if (result.path) setOutputDir(result.path);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "目录选择失败");
+    } finally { setBusy(null); }
+  };
+
+  const searchBooks = async () => {
+    setBusy("search");
+    try {
+      const result = await api<{ items: NovelSearchResult[] }>("/api/novel-downloads/search", {
+        method: "POST", body: JSON.stringify({ provider, query: searchQuery }),
+      });
+      setSearchResults(result.items);
+      if (!result.items.length) onToast("error", "没有找到匹配书籍");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "站内搜索失败");
+    } finally { setBusy(null); }
+  };
+
+  const loadPreview = async (sourceInput = input) => {
+    setBusy("preview");
+    try {
+      const result = await api<NovelPreview>("/api/novel-downloads/preview", {
+        method: "POST", body: JSON.stringify({ provider, input: sourceInput }),
+      });
+      setInput(sourceInput);
+      setPreview(result);
+      setRangeStart(1);
+      setRangeEnd(Math.max(1, result.chapterCount));
+    } catch (error) {
+      setPreview(null);
+      onToast("error", error instanceof Error ? error.message : "书籍预览失败");
+    } finally { setBusy(null); }
+  };
+
+  const healthCheck = async () => {
+    setBusy("health");
+    try {
+      const result = await api<{ title: string; chapterTitle: string | null }>("/api/novel-downloads/health-check", {
+        method: "POST", body: JSON.stringify({ provider, input }),
+      });
+      setProviderHealth((current) => ({ ...current, [provider]: "ok" }));
+      onToast("ok", `平台检查通过：${result.title} · ${result.chapterTitle ?? "首个公开章节"}`);
+    } catch (error) {
+      setProviderHealth((current) => ({ ...current, [provider]: "error" }));
+      onToast("error", error instanceof Error ? error.message : "平台健康检查失败");
+    } finally { setBusy(null); }
+  };
+
+  const toggleFormat = (format: NovelDownloadFormat) => {
+    setFormats((current) => current.includes(format)
+      ? current.length === 1 ? current : current.filter((item) => item !== format)
+      : [...current, format]);
+  };
+
+  const startDownload = async () => {
+    if (!preview || !confirmed) return;
+    setBusy("start");
+    try {
+      const job = await api<NovelDownloadJob>("/api/novel-downloads", {
+        method: "POST",
+        body: JSON.stringify({
+          provider,
+          input,
+          outputDir,
+          formats,
+          rangeStart: customRange ? rangeStart : null,
+          rangeEnd: customRange ? rangeEnd : null,
+          confirmed: true,
+        }),
+      });
+      setJobs((current) => [job, ...current]);
+      setSelectedId(job.id);
+      onToast("ok", "小说任务已加入下载队列");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "小说下载创建失败");
+    } finally { setBusy(null); }
+  };
+
+  const jobAction = async (job: NovelDownloadJob, action: "cancel" | "retry") => {
+    setBusy(`${action}-${job.id}`);
+    try {
+      const next = await api<NovelDownloadJob>(`/api/novel-downloads/${job.id}/${action}`, { method: "POST" });
+      if (action === "retry") {
+        setJobs((current) => [next, ...current]);
+        setSelectedId(next.id);
+      } else setJobs((current) => current.map((item) => item.id === next.id ? next : item));
+      onToast("ok", action === "retry" ? "已创建重试任务" : "任务已取消");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "任务操作失败");
+    } finally { setBusy(null); }
+  };
+
+  const openLibraryFile = async (path: string, reveal = false) => {
+    try {
+      await api(`/api/novel-library/${reveal ? "reveal" : "open"}`, { method: "POST", body: JSON.stringify({ path }) });
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "文件打开失败");
+    }
+  };
+
+  return <div className="download-workbench novel-workbench">
+    <section className="download-hero novel-download-hero">
+      <div>
+        <span className="writing-kicker"><BookOpen size={14} /> 小说下载 · NOVEL DOWNLOADER</span>
+        <h2>公开免费章节，下载到你指定的本机目录</h2>
+        <p>支持番茄、起点、17K、飞卢、QQ 阅读、刺猬猫与 SF 轻小说。不会保存账号、Cookie，也不会解析 VIP、付费墙或加密章节。</p>
+      </div>
+      <div className="download-hero-stat"><strong>{library.length}</strong><span>本机书库</span></div>
+    </section>
+
+    <section className="novel-component-bar">
+      <div><ShieldCheck size={17} /><span><strong>固定版本、独立环境</strong><small>番茄 v{capabilities?.versions.tomato ?? "2.4.13"} · NovelDownloader {capabilities?.versions.generic ?? "3.1.1"} · MIT</small></span></div>
+      <button type="button" className="secondary-button" disabled={busy === "install" || capabilities?.install.status === "installing"} onClick={() => void install()}>
+        {busy === "install" ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />}
+        {capabilities?.providers.every((item) => item.status === "available") ? "重新校验组件" : "安装小说下载组件"}
+      </button>
+    </section>
+
+    <div className="novel-provider-grid">
+      {capabilities?.providers.map((item) => <button key={item.id} type="button" className={provider === item.id ? "active" : ""} onClick={() => { setProvider(item.id); setPreview(null); setSearchResults([]); }}>
+        <span><BookOpen size={15} /></span><strong>{item.name}</strong><small className={`provider-state state-${providerHealth[item.id] === "error" ? "error" : item.status}`}>{providerHealth[item.id] === "error" ? "平台异常" : item.status === "available" ? "可用" : item.status === "installing" ? "安装中" : item.status === "error" ? "平台异常" : "组件缺失"}</small>
+      </button>)}
+    </div>
+
+    <div className="novel-download-layout">
+      <aside className="download-history novel-job-list">
+        <div className="download-history-head"><span>任务队列</span><b>{jobs.length}</b></div>
+        {jobs.map((job) => <button key={job.id} type="button" className={selectedJob?.id === job.id ? "active" : ""} onClick={() => setSelectedId(job.id)}>
+          <span className={`download-history-icon status-${job.status}`}>{job.status === "running" || job.status === "queued" ? <LoaderCircle className="spin" size={14} /> : job.status === "completed" ? <Check size={14} /> : <AlertTriangle size={14} />}</span>
+          <span><strong>{job.title || job.sourceBookId}</strong><small>{novelStatusLabel[job.status]} · {job.progressCurrent}/{job.progressTotal || "?"}</small></span>
+        </button>)}
+        {!jobs.length && <p>还没有小说任务。全局一次运行一个任务，其余会自动排队。</p>}
+      </aside>
+
+      <div className="download-main">
+        <section className="download-form novel-form">
+          <div className="section-title"><div><p className="eyebrow">新建小说下载</p><h3>{selectedProvider?.name ?? "选择平台"}</h3></div><span className={`status-badge ${selectedProvider?.status === "available" ? "status-success" : "status-error"}`}>{selectedProvider?.message ?? "正在读取组件状态"}</span></div>
+          {selectedProvider?.supportsSearch && <div className="novel-search-row">
+            <input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={`在${selectedProvider.name}搜索书名或作者`} />
+            <button type="button" className="secondary-button" disabled={!searchQuery.trim() || busy === "search" || selectedProvider.status !== "available"} onClick={() => void searchBooks()}>{busy === "search" ? <LoaderCircle className="spin" size={14} /> : <Search size={14} />} 搜索</button>
+          </div>}
+          {!!searchResults.length && <div className="novel-search-results">{searchResults.map((item) => <button key={`${item.provider}-${item.bookId}`} type="button" onClick={() => void loadPreview(item.sourceUrl)}><strong>{item.title}</strong><span>{item.author || "作者未知"} · ID {item.bookId}</span></button>)}</div>}
+          <label className="novel-source-input">书籍链接或 ID<div><input value={input} onChange={(event) => { setInput(event.target.value); setPreview(null); }} placeholder="粘贴书籍详情页链接；输入纯数字 ID 时以当前平台识别" /><span className="novel-source-actions"><button type="button" className="secondary-button" disabled={!input.trim() || busy === "health" || selectedProvider?.status !== "available"} onClick={() => void healthCheck()}>{busy === "health" ? <LoaderCircle className="spin" size={14} /> : <ShieldCheck size={14} />} 平台检查</button><button type="button" className="secondary-button" disabled={!input.trim() || busy === "preview" || selectedProvider?.status !== "available"} onClick={() => void loadPreview()}>{busy === "preview" ? <LoaderCircle className="spin" size={14} /> : <BookOpen size={14} />} 读取书籍</button></span></div></label>
+
+          {preview && <article className="novel-preview-card">
+            {preview.coverUrl ? <img src={coverSrc(preview.coverUrl)} alt={`${preview.title}封面`} /> : <div className="novel-cover-placeholder"><BookOpen size={24} /></div>}
+            <div><p>{selectedProvider?.name} · {preview.serialStatus ?? "状态未知"}</p><h3>{preview.title}</h3><strong>{preview.author || "作者未知"}</strong><span>{preview.summary || "暂无简介"}</span><small>目录 {preview.chapterCount} 章 · 标记公开免费 {preview.freeChapterCount ?? preview.chapterCount} 章（{preview.freeRangeStart ?? 1}–{preview.freeRangeEnd ?? preview.chapterCount}）<br />{preview.firstChapterTitle ?? "首章未知"} → {preview.lastChapterTitle ?? "末章未知"}</small></div>
+          </article>}
+
+          {preview && <div className="novel-download-options">
+            <label>保存目录<div className="path-input"><input value={outputDir} onChange={(event) => setOutputDir(event.target.value)} /><button type="button" disabled={busy === "directory"} onClick={() => void chooseOutputDir()}>{busy === "directory" ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />} 选择</button></div></label>
+            <fieldset><legend>输出格式</legend><label><input type="checkbox" checked={formats.includes("txt")} onChange={() => toggleFormat("txt")} /> TXT</label><label><input type="checkbox" checked={formats.includes("epub")} onChange={() => toggleFormat("epub")} /> EPUB</label></fieldset>
+            <fieldset><legend>章节范围</legend><label><input type="radio" checked={!customRange} onChange={() => setCustomRange(false)} /> 全部公开免费章节</label><label><input type="radio" checked={customRange} onChange={() => setCustomRange(true)} /> 指定范围</label>{customRange && <span className="novel-range"><input type="number" min={1} max={preview.chapterCount} value={rangeStart} onChange={(event) => setRangeStart(Number(event.target.value))} />—<input type="number" min={rangeStart} max={preview.chapterCount} value={rangeEnd} onChange={(event) => setRangeEnd(Number(event.target.value))} /></span>}</fieldset>
+          </div>}
+
+          {preview && <label className="download-disclaimer"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} /><span><strong>仅下载我有权访问的公开免费章节</strong><small>遇到 VIP、空正文、验证码或页面变化时会停止或跳过，并在任务中列出缺章；不会写入伪正文。</small></span></label>}
+          {preview && <div className="download-submit-row"><small>任务会先写入临时目录，完成校验后再移动到所选目录。</small><button type="button" className="primary-button" disabled={!confirmed || !outputDir.trim() || busy === "start" || rangeEnd < rangeStart} onClick={() => void startDownload()}>{busy === "start" ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />} 加入下载队列</button></div>}
+        </section>
+
+        {selectedJob && <section className="download-progress-card">
+          <header><div><p className="eyebrow">任务进度</p><h3>{selectedJob.title || selectedJob.sourceBookId}</h3></div><span className={`status-badge status-${selectedJob.status === "completed" ? "success" : selectedJob.status === "running" || selectedJob.status === "queued" ? "warning" : "error"}`}>{novelStatusLabel[selectedJob.status]}</span></header>
+          <div className="download-metrics"><span><strong>{selectedJob.progressCurrent}/{selectedJob.progressTotal || "?"}</strong><small>已处理</small></span><span><strong>{selectedJob.downloadedChapters}</strong><small>有效章节</small></span><span><strong>{selectedJob.missingChapters.length}</strong><small>缺章</small></span><span><strong>{selectedJob.formats.join(" + ").toUpperCase()}</strong><small>格式</small></span></div>
+          <div className="download-progress-track"><i style={{ width: `${selectedJob.progressTotal ? Math.min(100, selectedJob.progressCurrent / selectedJob.progressTotal * 100) : selectedJob.status === "queued" ? 1 : 4}%` }} /></div>
+          <div className="download-destination"><FolderOpen size={14} /><span title={selectedJob.outputDir}>{selectedJob.outputDir}</span>{(selectedJob.status === "running" || selectedJob.status === "queued") && <button type="button" className="secondary-button" onClick={() => void jobAction(selectedJob, "cancel")}><XCircle size={14} /> 取消</button>}{["failed", "partial", "cancelled", "interrupted"].includes(selectedJob.status) && <button type="button" className="secondary-button" onClick={() => void jobAction(selectedJob, "retry")}><RefreshCw size={14} /> 重试</button>}</div>
+          {selectedJob.error && <div className="download-error"><AlertTriangle size={15} /> {selectedJob.error}</div>}
+          {!!selectedJob.missingChapters.length && <div className="novel-missing">缺失章节：{selectedJob.missingChapters.join("、")}</div>}
+          <details className="download-log" open={selectedJob.status !== "completed"}><summary>进度日志</summary><pre>{selectedJob.log || "等待队列调度…"}</pre></details>
+        </section>}
+
+        <section className="novel-library-card">
+          <header><div><p className="eyebrow">本机书库</p><h3>已完成小说</h3></div><span><Library size={15} /> {library.length} 本</span></header>
+          <div className="novel-library-list">{library.map((item) => <article key={item.id}>
+            {item.coverUrl ? <img src={coverSrc(item.coverUrl)} alt="" /> : <div className="novel-library-icon"><BookOpen size={18} /></div>}
+            <div><strong>{item.title}</strong><small>{item.author || "作者未知"} · {item.chapterCount} 章 · {item.formats.join("/").toUpperCase()}</small><span title={item.outputFiles[0]}>{item.outputFiles[0]}</span></div>
+            <div className="novel-library-actions"><button type="button" onClick={onOpenKnowledge}><Layers3 size={13} /> 配成案例</button><button type="button" onClick={() => void openLibraryFile(item.outputFiles[0])}><ExternalLink size={13} /> 打开文件</button><button type="button" onClick={() => void openLibraryFile(item.outputFiles[0], true)}><FolderOpen size={13} /> 在访达中显示</button></div>
+          </article>)}</div>
+          {!library.length && <p className="novel-library-empty">完成并校验后的小说会出现在这里。</p>}
         </section>
       </div>
     </div>
-  );
+  </div>;
+}
+
+function DownloadCenter({ onToast, onOpenKnowledge }: { onToast: (tone: "ok" | "error", text: string) => void; onOpenKnowledge:()=>void }) {
+  const [tab, setTab] = useState<"series" | "novel">("novel");
+  return <div className="download-center">
+    <div className="download-center-tabs" role="tablist" aria-label="下载类型">
+      <button type="button" role="tab" aria-selected={tab === "series"} className={tab === "series" ? "active" : ""} onClick={() => setTab("series")}><Film size={15} /> 漫剧下载</button>
+      <button type="button" role="tab" aria-selected={tab === "novel"} className={tab === "novel" ? "active" : ""} onClick={() => setTab("novel")}><BookOpen size={15} /> 小说下载</button>
+    </div>
+    {tab === "series" ? <SeriesDownloadWorkbench onToast={onToast} onOpenKnowledge={onOpenKnowledge} /> : <NovelDownloadWorkbench onToast={onToast} onOpenKnowledge={onOpenKnowledge} />}
+  </div>;
+}
+
+function LeleAnalysisSettings({ onToast }: { onToast: (tone:"ok"|"error",text:string)=>void }) {
+  const [settings,setSettings]=useState<LeleUiSettings|null>(null); const [capabilities,setCapabilities]=useState<SeriesAnalysisCapabilities|null>(null); const [apiKey,setApiKey]=useState(""); const [busy,setBusy]=useState<string|null>(null);
+  const load=useCallback(async()=>{const[c,s]=await Promise.all([api<SeriesAnalysisCapabilities>("/api/series-analysis/capabilities"),api<LeleUiSettings>("/api/series-analysis/lele-settings")]);setCapabilities(c);setSettings(s);},[]);
+  useEffect(()=>{const initial=window.setTimeout(()=>void load().catch(()=>undefined),0);return()=>window.clearTimeout(initial);},[load]);
+  const install=async()=>{setBusy("install");try{await api("/api/series-analysis/lele-install",{method:"POST",body:"{}"});await load();onToast("ok","视频解析组件已安装并校验");}catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"视频解析组件安装失败");}finally{setBusy(null);}};
+  const save=async()=>{if(!settings)return;setBusy("save");try{const next=await api<LeleUiSettings>("/api/series-analysis/lele-settings",{method:"POST",body:JSON.stringify({...settings,apiKey:apiKey||undefined})});setSettings(next);setApiKey("");await load();onToast("ok","全模态配置已保存，API Key 已写入 Mac 钥匙串");}catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"全模态配置保存失败");}finally{setBusy(null);}};
+  const test=async()=>{setBusy("test");try{const result=await api<{message:string}>("/api/series-analysis/lele-test",{method:"POST"});onToast("ok",result.message);}catch(error){onToast("error",error instanceof Error?formatSeriesToolMessage(error.message):"全模态连接失败");}finally{setBusy(null);}};
+  return <section className="setting-section vertical lele-component-settings">
+    <div className="setting-copy"><strong>百炼视频提取模型</strong><small>仅视频提取固定使用 qwen3.5-omni-flash；资料库证据解析走 Codex，不使用此 API。API Key 只保存在 Mac 钥匙串。</small></div>
+    <div className="lele-settings-status"><span className={`status-badge ${capabilities?.lele.installed?"status-success":"status-warning"}`}>{capabilities?.lele.installed?"视频组件已安装":"视频组件未安装"}</span><span className={`status-badge ${settings?.configured?"status-success":"status-warning"}`}>{settings?.configured?"模型 API 已配置":"模型 API 未配置"}</span></div>
+    {settings&&<><label>OpenAI 兼容 API 基础地址<input value={settings.baseUrl} readOnly/></label><label>全模态模型名<input value={settings.model} readOnly/></label><label>通义千问 API Key<input type="password" value={apiKey} onChange={event=>setApiKey(event.target.value)} placeholder={settings.configured?"已存入 Mac 钥匙串；留空不更改":"输入通义千问 API Key"}/></label><label>失败重试<select value={settings.retryCount} onChange={event=>setSettings({...settings,retryCount:Number(event.target.value)})}>{Array.from({length:21},(_,value)=><option key={value} value={value}>{value} 次</option>)}</select><small>首次请求之外的重试数；限流/服务端故障按原版规则最多额外补试3次，可能产生费用。</small></label>
+      <label>提取提示词版本<select value={settings.promptProfile??"original"} onChange={event=>{const promptProfile=event.target.value as "original"|"custom";setSettings({...settings,promptProfile,prompt:promptProfile==="original"?settings.originalPrompt??settings.prompt:settings.customPrompt??settings.prompt});}}><option value="original">原版完整提示词（默认）</option><option value="custom">自定义精度规则（非原版）</option></select></label>
+      <small>{settings.promptProfile==="custom"?"仅使用你在下方填写的提示词，不暗加规则。原版全文单独保留；修改需保存才生效。":"完整保留原版场景示例、VO/OS约定和时间轴要求；不混入资料库证据规则。旧自定义提示词仍保留，可切换查看。"}</small>
+      <details><summary>查看实际提取提示词 · {settings.promptProfile==="custom"?"可编辑":"原版只读"}</summary><textarea readOnly={settings.promptProfile!=="custom"} value={settings.prompt} onChange={event=>setSettings({...settings,prompt:event.target.value,customPrompt:event.target.value})}/><small>提交时按原版注入视频文件名；只有分段视频追加原版时间范围说明，无其他隐藏提示词。</small></details></>}
+    <small className="lele-attribution">macOS 原生解析组件 {capabilities?.lele.nativeBridgeVersion??"未加载"} · {capabilities?.analysisModesVersion==="two-tier-v1"?"视频提取走百炼 · 证据核查走Codex":"两档策略等待核心更新"}</small>
+    <div className="lele-settings-actions"><button type="button" className="secondary-button" disabled={busy==="install"} onClick={()=>void install()}>{busy==="install"?<LoaderCircle className="spin" size={14}/>:<Download size={14}/>} {capabilities?.lele.installed?"重新安装":"安装组件"}</button><button type="button" className="secondary-button" disabled={!settings?.configured||busy==="test"} onClick={()=>void test()}>测试连接</button><button type="button" className="primary-button" disabled={!settings||busy==="save"} onClick={()=>void save()}><Settings2 size={14}/>保存配置</button></div>
+  </section>;
+}
+
+function ProjectVisualStyleBar({ project, onSaved, onToast }: {
+  project: Project;
+  onSaved: () => void;
+  onToast: (tone: "ok" | "error", text: string) => void;
+}) {
+  const [visualStyle, setVisualStyle] = useState<ProjectVisualStyle>(project.visualStyle);
+  const [notes, setNotes] = useState(project.visualStyleNotes);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { setVisualStyle(project.visualStyle); setNotes(project.visualStyleNotes); }, [project.id, project.visualStyle, project.visualStyleNotes]);
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api(`/api/projects/${project.id}/visual-style`, { method: "PATCH", body: JSON.stringify({ visualStyle, visualStyleNotes: notes.trim() }) });
+      onSaved();
+      onToast("ok", "项目资产图风格已保存");
+    } catch (error) { onToast("error", error instanceof Error ? error.message : "项目资产图风格保存失败"); }
+    finally { setSaving(false); }
+  };
+  return <section className="project-visual-style-bar" aria-label="项目资产图风格">
+    <div><strong>项目资产图风格</strong><small>只影响当前项目的人物、场景与道具资产。</small></div>
+    <label>视觉世界<select value={visualStyle} onChange={(event) => setVisualStyle(event.target.value as ProjectVisualStyle)}>{VISUAL_STYLE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+    <label className="project-style-notes">补充说明<input value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="年份/朝代、地域、阶层、材料与禁止元素" /></label>
+    <button type="button" disabled={saving} onClick={() => void save()}>{saving ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}保存</button>
+  </section>;
+}
+
+function NovelDownloadSettings({ onToast }: { onToast: (tone: "ok" | "error", text: string) => void }) {
+  const [capabilities, setCapabilities] = useState<NovelCapabilities | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const load = () => api<NovelCapabilities>("/api/novel-downloads/capabilities").then(setCapabilities);
+  useEffect(() => { void load().catch(() => undefined); }, []);
+  return <section className="setting-section vertical novel-component-settings">
+    <div className="setting-copy"><strong>小说下载组件</strong><small>依赖安装在本机独立目录，只处理公开免费章节；不保存账号、Cookie，不调用 Node 解密或 OCR。</small></div>
+    <div className="novel-settings-grid">
+      <span><strong>Tomato-Novel-Downloader</strong><small>v{capabilities?.versions.tomato ?? "2.4.13"} · SHA-256 校验 · MIT</small></span>
+      <span><strong>NovelDownloader</strong><small>{capabilities?.versions.generic ?? "3.1.1"} · Python 3.13 隔离环境 · MIT</small></span>
+      <span><strong>平台状态</strong><small>{capabilities ? `${capabilities.providers.filter((item) => item.status === "available").length} / ${capabilities.providers.length} 可用` : "正在读取"}</small></span>
+    </div>
+    <div className="novel-license-links">{capabilities?.licenses.map((item) => <a key={item.component} href={item.source} target="_blank" rel="noreferrer"><ExternalLink size={12} /> {item.component} · {item.license}</a>)}</div>
+    <button type="button" className="secondary-button full" disabled={installing} onClick={() => {
+      setInstalling(true);
+      void api("/api/novel-downloads/install", { method: "POST" }).then(load).then(() => onToast("ok", "小说下载组件已安装并校验")).catch((error) => onToast("error", error instanceof Error ? error.message : "组件安装失败")).finally(() => setInstalling(false));
+    }}>{installing ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />} {capabilities?.providers.every((item) => item.status === "available") ? "重新安装并校验" : "安装小说下载组件"}</button>
+  </section>;
 }
 
 function ScriptPipelineWorkbench({
   project,
+  view = "writing",
   usesOverseasWorkflow,
   storyboardAutomationSettings,
   storyboardShots,
@@ -786,6 +1473,7 @@ function ScriptPipelineWorkbench({
   onToast,
 }: {
   project: Project;
+  view?: "writing" | "assets";
   usesOverseasWorkflow: boolean;
   storyboardAutomationSettings: StoryboardAutomationSettings;
   storyboardShots: StoryboardShot[];
@@ -801,10 +1489,53 @@ function ScriptPipelineWorkbench({
   const [scriptPath, setScriptPath] = useState(
     usesOverseasWorkflow ? "" : `${project.rootPath.replace(/\/$/, "")}/剧本`,
   );
+  const [novelPath, setNovelPath] = useState("");
   const [mode, setMode] = useState<"15s" | "30s">(storyboardAutomationSettings.breakdownMode ?? "15s");
+  const [promptOutputRoot, setPromptOutputRoot] = useState(storyboardAutomationSettings.promptOutputRoot ?? "");
   const [busy, setBusy] = useState<string | null>(null);
   const [selectedEpisode, setSelectedEpisode] = useState<number | null>(null);
   const [remakeDraft, setRemakeDraft] = useState<BreakdownRemakeDraft | null>(null);
+  const [expandedBreakdownBatchId, setExpandedBreakdownBatchId] = useState<string | null>(null);
+  const [episodeEditor, setEpisodeEditor] = useState<BreakdownEpisodeEditor | null>(null);
+  const [extractProjectAssets, setExtractProjectAssets] = useState(true);
+  const [assetCategories, setAssetCategories] = useState<ProjectAssetExtractionCategory[]>([
+    "character", "wardrobe", "animal", "scene", "prop",
+  ]);
+  const [assetExtractionRun, setAssetExtractionRun] = useState<ProjectAssetExtractionRun | null>(null);
+  const [assetMergeSelection, setAssetMergeSelection] = useState<string[]>([]);
+  const [assetWorkflowRun, setAssetWorkflowRun] = useState<ProjectAssetWorkflowRun | null>(null);
+  const [assetWorkflowTab, setAssetWorkflowTab] = useState<"biographies" | "wardrobe" | "animals" | "scenes" | "props" | "conflicts">("biographies");
+  const [assetSourceDragTarget, setAssetSourceDragTarget] = useState<"novel" | "script" | null>(null);
+  const novelSourceInputRef = useRef<HTMLInputElement>(null);
+  const scriptSourceInputRef = useRef<HTMLInputElement>(null);
+  const compactScriptInputRef = useRef<HTMLInputElement>(null);
+  const episodeBreakdownTextRef = useRef<HTMLTextAreaElement>(null);
+  const episodeShotAnchors = useMemo(
+    () => breakdownShotAnchors(episodeEditor?.text ?? ""),
+    [episodeEditor?.text],
+  );
+
+  useEffect(() => setPromptOutputRoot(storyboardAutomationSettings.promptOutputRoot ?? ""), [storyboardAutomationSettings.promptOutputRoot]);
+
+  const choosePromptOutputRoot = async () => {
+    setBusy("choose-prompt-output-root");
+    try {
+      const result = await api<{ path: string | null }>("/api/system/choose-directory", { method: "POST" });
+      if (result.path) setPromptOutputRoot(result.path);
+    } catch (error) { onToast("error", error instanceof Error ? error.message : "分镜提示词目录选择失败"); }
+    finally { setBusy(null); }
+  };
+
+  const savePromptOutputRoot = async () => {
+    setBusy("save-prompt-output-root");
+    try {
+      await api(`/api/projects/${project.id}/storyboard-automation-settings`, {
+        method: "PATCH", body: JSON.stringify({ promptOutputRoot: promptOutputRoot.trim(), groupSize: 10 }),
+      });
+      onToast("ok", "分镜提示词存放目录已保存");
+    } catch (error) { onToast("error", error instanceof Error ? error.message : "分镜提示词目录保存失败"); }
+    finally { setBusy(null); }
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -823,10 +1554,62 @@ function ScriptPipelineWorkbench({
     };
   }, [refresh]);
 
+  const refreshAssetExtraction = useCallback(async (runId?: string | null) => {
+    try {
+      const run = runId
+        ? await api<ProjectAssetExtractionRun>(`/api/projects/${project.id}/asset-extractions/${runId}`)
+        : (await api<ProjectAssetExtractionRun[]>(`/api/projects/${project.id}/asset-extractions`))[0] ?? null;
+      setAssetExtractionRun(run);
+      return run;
+    } catch {
+      setAssetExtractionRun(null);
+      return null;
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refreshAssetExtraction(), 0);
+    const interval = window.setInterval(() => {
+      if (!assetExtractionRun || ["queued", "extracting"].includes(assetExtractionRun.status)) {
+        void refreshAssetExtraction(assetExtractionRun?.id);
+      }
+    }, 1500);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+    };
+  }, [assetExtractionRun?.id, assetExtractionRun?.status, refreshAssetExtraction]);
+
+  const refreshAssetWorkflow = useCallback(async (runId?: string | null) => {
+    try {
+      const run = runId
+        ? await api<ProjectAssetWorkflowRun>(`/api/projects/${project.id}/asset-workflows/${runId}`)
+        : (await api<ProjectAssetWorkflowRun[]>(`/api/projects/${project.id}/asset-workflows`))[0] ?? null;
+      setAssetWorkflowRun(run);
+      return run;
+    } catch {
+      setAssetWorkflowRun(null);
+      return null;
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refreshAssetWorkflow(), 0);
+    const interval = window.setInterval(() => {
+      if (assetWorkflowRun && !["completed", "failed"].includes(assetWorkflowRun.status)) void refreshAssetWorkflow(assetWorkflowRun.id);
+    }, 1800);
+    return () => { window.clearTimeout(initial); window.clearInterval(interval); };
+  }, [assetWorkflowRun?.id, assetWorkflowRun?.status, refreshAssetWorkflow]);
+
   const artifacts = summary?.artifacts ?? [];
   const runs = summary?.runs ?? [];
+  const currentImportedBatchIds = new Set((summary?.episodes ?? [])
+    .map((episode) => episode.approvedArtifactId)
+    .filter((artifactId): artifactId is string => Boolean(artifactId)));
   const importedBatches = artifacts
     .filter((artifact) => artifact.kind === "episode_batch" && artifact.status === "approved" && artifact.metadata?.directScriptImport === true)
+    .filter((artifact) => currentImportedBatchIds.has(artifact.id))
+    .sort((left, right) => (right.version ?? 0) - (left.version ?? 0))
     .filter((artifact, index, all) => all.findIndex((candidate) => candidate.scopeKey === artifact.scopeKey) === index)
     .sort((left, right) => (left.scopeKey ?? "").localeCompare(right.scopeKey ?? ""));
   const importedEpisodes = [...new Set((summary?.sourceDocuments ?? [])
@@ -837,6 +1620,7 @@ function ScriptPipelineWorkbench({
     .filter((episode) => Number.isInteger(episode) && episode > 0))]
     .sort((left, right) => left - right);
   const developmentDocument = (summary?.sourceDocuments ?? []).find((document) => document.kind === "development_script");
+  const novelDocument = (summary?.sourceDocuments ?? []).find((document) => document.kind === "novel");
   const developmentMetadata = developmentDocument?.metadata && typeof developmentDocument.metadata === "object"
     ? developmentDocument.metadata as Record<string, unknown>
     : {};
@@ -862,12 +1646,23 @@ function ScriptPipelineWorkbench({
     const syncPath = window.setTimeout(() => setDevelopmentPath(originalPath), 0);
     return () => window.clearTimeout(syncPath);
   }, [developmentDocument?.originalPath, usesOverseasWorkflow]);
+  useEffect(() => {
+    const originalPath = typeof novelDocument?.originalPath === "string" ? novelDocument.originalPath : "";
+    if (!originalPath || novelPath.trim()) return;
+    const syncPath = window.setTimeout(() => setNovelPath(originalPath), 0);
+    return () => window.clearTimeout(syncPath);
+  }, [novelDocument?.originalPath, novelPath]);
   const completeEpisodes = new Set(importedBatches.flatMap((artifact) =>
     ((artifact.metadata?.episodeNumbers as number[] | undefined) ?? []).map(Number),
   ));
   const pendingEpisodes = importedEpisodes.filter((episode) => !completeEpisodes.has(episode));
   const latestRunFor = (artifact: WritingArtifactView) => runs
-    .filter((run) => run.stage === "shot_breakdown" && run.scopeKey === artifact.scopeKey && recordText(run.expectedSchema, "breakdownMode") === mode)
+    .filter((run) =>
+      run.stage === "shot_breakdown" &&
+      run.scopeKey === artifact.scopeKey &&
+      recordText(run.expectedSchema, "breakdownMode") === mode &&
+      run.inputArtifactIds?.includes(artifact.id),
+    )
     .sort((left, right) => (right.createdAt ?? "").localeCompare(left.createdAt ?? ""))[0];
   const breakdownFor = (artifact: WritingArtifactView) => artifacts
     .filter((candidate) =>
@@ -875,6 +1670,29 @@ function ScriptPipelineWorkbench({
       recordText(candidate.metadata, "breakdownMode") === mode && !["legacy", "stale"].includes(candidate.status ?? ""),
     )
     .sort((left, right) => (right.version ?? 0) - (left.version ?? 0))[0];
+  const breakdownEpisodeNumbers = (artifact: WritingArtifactView) =>
+    ((artifact.metadata?.episodeNumbers as number[] | undefined) ?? [])
+      .map(Number)
+      .filter((episode) => Number.isInteger(episode) && episode > 0)
+      .sort((left, right) => left - right);
+  const shotsForBreakdownEpisode = (output: WritingArtifactView, episodeNumber: number) => {
+    const scopeIds = output.metadata?.scopeIdsByEpisode && typeof output.metadata.scopeIdsByEpisode === "object"
+      ? output.metadata.scopeIdsByEpisode as Record<string, unknown>
+      : {};
+    const declaredScopeId = typeof scopeIds[String(episodeNumber)] === "string"
+      ? String(scopeIds[String(episodeNumber)])
+      : "";
+    const candidates = storyboardShots.filter((shot) =>
+      shot.episodeNumber === episodeNumber && shot.breakdownMode === mode,
+    );
+    const linked = candidates.filter((shot) =>
+      shot.breakdownArtifactId === output.id || (declaredScopeId && shot.scopeId === declaredScopeId),
+    );
+    if (linked.length) return linked.sort((left, right) => left.shotNumber - right.shotNumber);
+    const latestScopeCode = candidates.map((shot) => shot.scopeCode).sort().at(-1);
+    return candidates.filter((shot) => shot.scopeCode === latestScopeCode)
+      .sort((left, right) => left.shotNumber - right.shotNumber);
+  };
   const friendlyBreakdownError = (message?: string | null) => {
     if (!message) return "生成失败，可重试";
     if (message.includes("expected number") || message.includes("expected array") || message.trim().startsWith("[")) {
@@ -895,20 +1713,231 @@ function ScriptPipelineWorkbench({
         completeBatches: Array<{ scopeKey: string }>;
         incompleteBatches: Array<{ scopeKey: string; missingEpisodes: number[] }>;
         skippedVersions: Array<{ episodeNumber: number; name: string }>;
+        assetExtractionRunId: string | null;
       }>(`/api/writing/projects/${project.id}/scripts/import-path`, {
         method: "POST",
-        body: JSON.stringify({ path: scriptPath.trim() }),
+        body: JSON.stringify({
+          path: scriptPath.trim(),
+          assetExtraction: {
+            enabled: extractProjectAssets,
+            categories: assetCategories,
+          },
+        }),
       });
+      if (result.assetExtractionRunId) await refreshAssetExtraction(result.assetExtractionRunId);
       await refresh();
-      const pending = result.incompleteBatches.length
-        ? `；${result.incompleteBatches.map((item) => `${item.scopeKey} 缺 EP${item.missingEpisodes.map((episode) => String(episode).padStart(3, "0")).join("、EP")}`).join("；")}`
-        : "";
       const skipped = result.skippedVersions.length
         ? `；已自动忽略 ${result.skippedVersions.length} 个旧版本`
         : "";
-      onToast("ok", `已识别 ${result.count} 集，生成 ${result.completeBatches.length} 个正式批次${skipped}${pending}`);
+      onToast("ok", `已识别 ${result.count} 集，生成 ${result.completeBatches.length} 个可拆镜批次${skipped}`);
     } catch (error) {
       onToast("error", error instanceof Error ? error.message : "剧本导入失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const startAssetWorkflow = async () => {
+    if (!novelPath.trim() && !scriptPath.trim()) return;
+    setBusy("asset-workflow-start");
+    try {
+      const run = await api<ProjectAssetWorkflowRun>(`/api/projects/${project.id}/asset-workflows`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(novelPath.trim() ? { novelPath: novelPath.trim() } : {}),
+          ...(scriptPath.trim() ? { scriptPath: scriptPath.trim() } : {}),
+        }),
+      });
+      setAssetWorkflowRun(run);
+      await refresh();
+      onToast("ok", "已建立不可变来源快照，正在分析整剧人物与视觉资产");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "整剧资产工作流启动失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const updateAssetWorkflowPlan = (updater: (plan: ProjectAssetWorkflowPlan) => ProjectAssetWorkflowPlan) => {
+    setAssetWorkflowRun((current) => current?.plan ? { ...current, plan: updater(current.plan) } : current);
+  };
+
+  const saveAssetWorkflowPlan = async () => {
+    if (!assetWorkflowRun?.plan) return;
+    setBusy("asset-workflow-save");
+    try {
+      const run = await api<ProjectAssetWorkflowRun>(`/api/projects/${project.id}/asset-workflows/${assetWorkflowRun.id}/plan`, {
+        method: "PATCH", body: JSON.stringify({ plan: assetWorkflowRun.plan }),
+      });
+      setAssetWorkflowRun(run);
+      onToast("ok", "人物小传、换装阶段和视觉合同已保存");
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "资产方案保存失败");
+    } finally { setBusy(null); }
+  };
+
+  const confirmAssetWorkflowPlan = async () => {
+    if (!assetWorkflowRun?.plan) return;
+    setBusy("asset-workflow-confirm-plan");
+    try {
+      await api(`/api/projects/${project.id}/asset-workflows/${assetWorkflowRun.id}/plan`, {
+        method: "PATCH", body: JSON.stringify({ plan: assetWorkflowRun.plan }),
+      });
+      const result = await api<{ run: ProjectAssetWorkflowRun; identityQueued: number; sceneAnchorsQueued: number }>(
+        `/api/projects/${project.id}/asset-workflows/${assetWorkflowRun.id}/confirm-plan`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      setAssetWorkflowRun(result.run);
+      onToast("ok", `已确认方案：人物身份卡 ${result.identityQueued} 张、场景锚点 ${result.sceneAnchorsQueued} 张开始生成`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "资料与方案确认失败");
+    } finally { setBusy(null); }
+  };
+
+  const confirmAssetWorkflowGate = async () => {
+    if (!assetWorkflowRun?.plan) return;
+    setBusy("asset-workflow-confirm-gate");
+    try {
+      const library = await api<{ definitions: ProjectAssetDefinition[]; variants: ProjectAssetVariant[] }>(`/api/projects/${project.id}/development-assets`);
+      const names = new Set(assetWorkflowRun.plan.biographies.map((item) => item.canonicalName));
+      const ids = new Set(library.definitions.filter((item) => item.kind === "character_individual" && names.has(item.canonicalName)).map((item) => item.id));
+      const identityVariantIds = library.variants.filter((item) => ids.has(item.assetId) && item.variantType === "identity").map((item) => item.id);
+      const result = await api<{ run: ProjectAssetWorkflowRun; queued: number }>(
+        `/api/projects/${project.id}/asset-workflows/${assetWorkflowRun.id}/confirm-gate-assets`,
+        { method: "POST", body: JSON.stringify({ approved: true, identityVariantIds }) },
+      );
+      setAssetWorkflowRun(result.run);
+      onToast("ok", `身份与场景风格已锁定，已提交 ${result.queued} 张资料库资产`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "第二次门禁确认失败");
+    } finally { setBusy(null); }
+  };
+
+  const retryAssetWorkflow = async () => {
+    if (!assetWorkflowRun) return;
+    setBusy("asset-workflow-retry");
+    try {
+      const result = await api<{ queued?: number; status?: ProjectAssetWorkflowRun["status"] }>(`/api/projects/${project.id}/asset-workflows/${assetWorkflowRun.id}/retry`, {
+        method: "POST", body: JSON.stringify({}),
+      });
+      onToast("ok", result.status === "analyzing" ? "已重新开始全文分析" : `已提交 ${result.queued ?? 0} 张允许自动返工的资产`);
+      await refreshAssetWorkflow(assetWorkflowRun.id);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "资产返工失败");
+    } finally { setBusy(null); }
+  };
+
+  const updateExtractionPreview = (
+    updater: (items: ProjectAssetExtractionDraftItem[]) => ProjectAssetExtractionDraftItem[],
+  ) => {
+    setAssetExtractionRun((current) => current?.preview ? {
+      ...current,
+      preview: { ...current.preview, items: updater(current.preview.items) },
+    } : current);
+  };
+
+  const mergeExtractionItems = () => {
+    if (!assetExtractionRun?.preview || assetMergeSelection.length < 2) return;
+    const selected = assetExtractionRun.preview.items.filter((item) => assetMergeSelection.includes(item.key));
+    if (new Set(selected.map((item) => item.kind)).size !== 1) {
+      onToast("error", "只能合并同一类型的资产");
+      return;
+    }
+    const [target, ...sources] = selected;
+    const sourceKeys = new Set(sources.map((item) => item.key));
+    const variantKeyMap = new Map<string, string>();
+    const variants = [...target.variants];
+    for (const source of sources) {
+      for (const variant of source.variants) {
+        const equivalent = variants.find((candidate) =>
+          candidate.variantType === variant.variantType && candidate.label === variant.label);
+        if (equivalent) variantKeyMap.set(variant.key, equivalent.key);
+        else {
+          const nextKey = `${target.key}:${variant.variantCode}-${variant.key.slice(-6)}`;
+          variantKeyMap.set(variant.key, nextKey);
+          variants.push({ ...variant, key: nextKey });
+        }
+      }
+    }
+    const occurrences = [
+      ...target.occurrences,
+      ...sources.flatMap((source) => source.occurrences.map((occurrence) => ({
+        ...occurrence,
+        variantKey: variantKeyMap.get(occurrence.variantKey) ?? occurrence.variantKey,
+      }))),
+    ];
+    const merged: ProjectAssetExtractionDraftItem = {
+      ...target,
+      aliases: [...new Set([...target.aliases, ...sources.flatMap((item) => [item.canonicalName, ...item.aliases])])],
+      evidence: [...new Set([...target.evidence, ...sources.flatMap((item) => item.evidence)])],
+      variants,
+      occurrences,
+    };
+    updateExtractionPreview((items) => items
+      .filter((item) => !sourceKeys.has(item.key))
+      .map((item) => item.key === target.key ? merged : item));
+    setAssetMergeSelection([]);
+  };
+
+  const splitExtractionOccurrence = (
+    item: ProjectAssetExtractionDraftItem,
+    occurrenceIndex: number,
+  ) => {
+    const name = window.prompt("拆分后的资产标准名称", `${item.canonicalName}·新资产`)?.trim();
+    if (!name) return;
+    const occurrence = item.occurrences[occurrenceIndex];
+    const variant = item.variants.find((candidate) => candidate.key === occurrence.variantKey);
+    if (!variant) return;
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const key = `${item.kind}:${name.replace(/\s+/g, "").toLocaleLowerCase()}:${suffix}`;
+    const variantKey = `${key}:${variant.variantCode}`;
+    const split: ProjectAssetExtractionDraftItem = {
+      ...item,
+      key,
+      canonicalName: name,
+      aliases: [name],
+      evidence: [occurrence.evidence],
+      variants: [{ ...variant, key: variantKey }],
+      occurrences: [{ ...occurrence, variantKey }],
+    };
+    updateExtractionPreview((items) => [
+      ...items.map((candidate) => candidate.key === item.key
+        ? { ...candidate, occurrences: candidate.occurrences.filter((_, index) => index !== occurrenceIndex) }
+        : candidate),
+      split,
+    ]);
+  };
+
+  const confirmAssetExtraction = async () => {
+    if (!assetExtractionRun?.preview) return;
+    setBusy("asset-extraction-confirm");
+    try {
+      await api(`/api/projects/${project.id}/asset-extractions/${assetExtractionRun.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ preview: assetExtractionRun.preview }),
+      });
+      const result = await api<{ run: ProjectAssetExtractionRun }>(
+        `/api/projects/${project.id}/asset-extractions/${assetExtractionRun.id}/confirm`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      setAssetExtractionRun(result.run);
+      onToast("ok", `整剧资产清单已应用，共 ${assetExtractionRun.preview.summary.selectedVariantCount} 张待生产资产`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "资产清单应用失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const generateAppliedProjectAssets = async () => {
+    setBusy("asset-extraction-generate");
+    try {
+      const result = await api<{ count: number }>(`/api/projects/${project.id}/development-assets/generate`, {
+        method: "POST", body: JSON.stringify({ provider: "auto" }),
+      });
+      onToast("ok", `已按依赖顺序提交 ${result.count} 张项目资产`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "项目资产提交失败");
     } finally {
       setBusy(null);
     }
@@ -949,6 +1978,39 @@ function ScriptPipelineWorkbench({
     }
   };
 
+  const uploadAssetWorkflowSources = async (kind: "novel" | "script", files: File[]) => {
+    if (!files.length) return;
+    const allowed = kind === "novel" ? /\.(?:txt|md|docx)$/i : /\.(?:txt|md|docx|zip)$/i;
+    const accepted = files.filter((file) => allowed.test(file.name));
+    if (!accepted.length || (kind === "novel" && accepted.length !== 1)) {
+      onToast("error", kind === "novel" ? "原著槽请选择一个 TXT、MD 或 DOCX 文件" : "剧本槽请选择 TXT、MD、DOCX 或 ZIP 文件");
+      return;
+    }
+    const busyKey = `asset-source-upload-${kind}`;
+    setBusy(busyKey);
+    try {
+      const form = new FormData();
+      for (const file of accepted) form.append("files", file, file.name);
+      const result = await api<{ path: string; fileCount: number; filenames: string[] }>(
+        `/api/projects/${project.id}/asset-workflows/source-files?kind=${kind}`,
+        { method: "POST", body: form },
+      );
+      if (kind === "novel") setNovelPath(result.path);
+      else setScriptPath(result.path);
+      onToast("ok", `${kind === "novel" ? "原著" : "正式剧本"}已接收 ${result.fileCount} 个文件`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "来源文件上传失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const dropAssetWorkflowSources = (kind: "novel" | "script", event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setAssetSourceDragTarget(null);
+    void uploadAssetWorkflowSources(kind, Array.from(event.dataTransfer.files));
+  };
+
   const startBreakdown = async (artifact: WritingArtifactView) => {
     setBusy(`breakdown-${artifact.id}`);
     try {
@@ -963,6 +2025,7 @@ function ScriptPipelineWorkbench({
             scopeKey: artifact.scopeKey,
             inputArtifactIds: [artifact.id],
             breakdownMode: mode,
+            shotCountPolicy: mode === "30s" ? "adaptive" : undefined,
             autoExecute: true,
           }),
         });
@@ -987,12 +2050,30 @@ function ScriptPipelineWorkbench({
     const metadataCounts = output.metadata?.shotCounts && typeof output.metadata.shotCounts === "object"
       ? output.metadata.shotCounts as Record<string, unknown>
       : {};
+    const capacityByEpisode = new Map(
+      (Array.isArray(output.metadata?.adaptiveCapacityEstimates)
+        ? output.metadata.adaptiveCapacityEstimates
+        : [])
+        .map((item) => item && typeof item === "object" ? item as Record<string, unknown> : null)
+        .filter((item): item is Record<string, unknown> => Boolean(item))
+        .map((item) => [Number(item.episode), item]),
+    );
+    const minimumCounts = Object.fromEntries(episodeNumbers.map((episode) => [
+      episode,
+      mode === "15s"
+        ? 6
+        : Math.max(1, Number(capacityByEpisode.get(episode)?.dialogueFloorShots ?? 1)),
+    ]));
+    const maximumCounts = Object.fromEntries(episodeNumbers.map((episode) => [
+      episode,
+      mode === "30s" ? Number.POSITIVE_INFINITY : 6,
+    ]));
     const originalCounts = Object.fromEntries(episodeNumbers.map((episode) => {
       const visibleCount = storyboardShots.filter((shot) => shot.episodeNumber === episode).length;
       const storedCount = Number(metadataCounts[String(episode)] ?? 0);
       return [episode, Number.isInteger(storedCount) && storedCount > 0
         ? storedCount
-        : visibleCount || (mode === "15s" ? 6 : 1)];
+        : visibleCount || minimumCounts[episode]];
     }));
     setRemakeDraft({
       sourceArtifact: artifact,
@@ -1000,19 +2081,30 @@ function ScriptPipelineWorkbench({
       scopeKey: artifact.scopeKey ?? "当前批次",
       episodeNumbers,
       originalCounts,
-      targetCounts: { ...originalCounts },
+      minimumCounts,
+      maximumCounts,
+      targetCounts: Object.fromEntries(episodeNumbers.map((episode) => [
+        episode,
+        mode === "30s"
+          ? Math.max(minimumCounts[episode], Number(capacityByEpisode.get(episode)?.baselineShotCount ?? originalCounts[episode]))
+          : 6,
+      ])),
+      countMode: mode === "30s" ? "adaptive" : "exact",
       note: "",
     });
   };
 
-  const applyRemakeCountPreset = (delta: -1 | 0 | 1) => {
+  const applyRemakeCountPreset = (preset: "adaptive" | -1 | 1) => {
     setRemakeDraft((current) => current ? {
       ...current,
+      countMode: preset === "adaptive" ? "adaptive" : "exact",
       targetCounts: Object.fromEntries(current.episodeNumbers.map((episode) => [
         episode,
         mode === "15s"
           ? 6
-          : Math.max(1, current.originalCounts[episode] + delta),
+          : preset === "adaptive"
+            ? current.originalCounts[episode]
+            : Math.max(current.minimumCounts[episode], current.originalCounts[episode] + preset),
       ])),
     } : null);
   };
@@ -1020,9 +2112,15 @@ function ScriptPipelineWorkbench({
   const updateRemakeCount = (episode: number, count: number) => {
     setRemakeDraft((current) => current ? {
       ...current,
+      countMode: "exact",
       targetCounts: {
         ...current.targetCounts,
-        [episode]: mode === "15s" ? 6 : Math.max(1, Math.round(count) || 1),
+        [episode]: mode === "15s"
+          ? 6
+          : Math.min(
+              current.maximumCounts[episode],
+              Math.max(current.minimumCounts[episode], Math.round(count) || current.minimumCounts[episode]),
+            ),
       },
     } : null);
   };
@@ -1039,10 +2137,11 @@ function ScriptPipelineWorkbench({
           scopeKey: remakeDraft.scopeKey,
           inputArtifactIds: [remakeDraft.sourceArtifact.id],
           breakdownMode: mode,
+          shotCountPolicy: mode === "30s" ? "adaptive" : undefined,
           autoExecute: true,
           idempotencyKey: `storyboard-remake:${remakeDraft.breakdownArtifactId}:${crypto.randomUUID()}`,
           sourceBreakdownArtifactId: remakeDraft.breakdownArtifactId,
-          shotCountTargets: mode === "30s"
+          shotCountTargets: mode === "30s" && remakeDraft.countMode === "exact"
             ? remakeDraft.episodeNumbers.map((episode) => ({
                 episode,
                 shotCount: remakeDraft.targetCounts[episode],
@@ -1061,26 +2160,114 @@ function ScriptPipelineWorkbench({
     }
   };
 
-  const availableEpisodes = [...new Set(storyboardShots.map((shot) => shot.episodeNumber))].sort((left, right) => left - right);
+  const openEpisodeBreakdown = (
+    sourceArtifact: WritingArtifactView,
+    breakdownArtifact: WritingArtifactView,
+    episodeNumber: number,
+  ) => {
+    const text = shotsForBreakdownEpisode(breakdownArtifact, episodeNumber)
+      .map((shot) => shot.sourceText.trim())
+      .join("\n\n");
+    if (!text) {
+      onToast("error", `EP${String(episodeNumber).padStart(3, "0")} 暂无可编辑的拆镜正文`);
+      return;
+    }
+    setEpisodeEditor({
+      sourceArtifact,
+      breakdownArtifact,
+      episodeNumber,
+      text,
+      savedText: text,
+      feedback: "",
+      activeShotNumber: breakdownShotAnchors(text)[0]?.shotNumber ?? null,
+    });
+  };
+
+  const jumpToEpisodeShot = (anchor: BreakdownShotAnchor) => {
+    const textarea = episodeBreakdownTextRef.current;
+    if (!textarea || !episodeEditor) return;
+    setEpisodeEditor((current) => current ? { ...current, activeShotNumber: anchor.shotNumber } : null);
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(anchor.start, anchor.end);
+    const beforeLines = episodeEditor.text.slice(0, anchor.start).split(/\r?\n/).length - 1;
+    const totalLines = Math.max(1, episodeEditor.text.split(/\r?\n/).length - 1);
+    const scrollableHeight = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+    textarea.scrollTop = Math.max(0, scrollableHeight * (beforeLines / totalLines) - 18);
+  };
+
+  const saveEpisodeBreakdown = async () => {
+    if (!episodeEditor) return;
+    const busyKey = `save-breakdown-episode-${episodeEditor.episodeNumber}`;
+    setBusy(busyKey);
+    try {
+      const result = await api<{ artifact: WritingArtifactView }>(
+        `/api/writing/projects/${project.id}/shot-breakdowns/${episodeEditor.breakdownArtifact.id}/episodes/${episodeEditor.episodeNumber}`,
+        { method: "PUT", body: JSON.stringify({ text: episodeEditor.text }) },
+      );
+      setEpisodeEditor((current) => current ? {
+        ...current,
+        breakdownArtifact: result.artifact,
+        savedText: current.text,
+      } : null);
+      await refresh();
+      onToast("ok", `EP${String(episodeEditor.episodeNumber).padStart(3, "0")} 拆镜修改已保存`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "拆镜修改保存失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const submitEpisodeBreakdownFeedback = async () => {
+    if (!episodeEditor?.feedback.trim()) {
+      onToast("error", "请先填写希望 Codex 如何改进这一集");
+      return;
+    }
+    const busyKey = `improve-breakdown-episode-${episodeEditor.episodeNumber}`;
+    setBusy(busyKey);
+    try {
+      await api(`/api/writing/projects/${project.id}/runs/start`, {
+        method: "POST",
+        body: JSON.stringify({
+          stage: "shot_breakdown",
+          scopeKey: episodeEditor.sourceArtifact.scopeKey,
+          inputArtifactIds: [episodeEditor.sourceArtifact.id],
+          breakdownMode: mode,
+          autoExecute: true,
+          idempotencyKey: `episode-breakdown-remake:${episodeEditor.breakdownArtifact.id}:${episodeEditor.episodeNumber}:${crypto.randomUUID()}`,
+          sourceBreakdownArtifactId: episodeEditor.breakdownArtifact.id,
+          remakeEpisodeNumbers: [episodeEditor.episodeNumber],
+          remakeInstruction: episodeEditor.feedback.trim(),
+        }),
+      });
+      setEpisodeEditor(null);
+      await refresh();
+      onToast("ok", `EP${String(episodeEditor.episodeNumber).padStart(3, "0")} 已交给 Codex 按意见重新拆镜`);
+    } catch (error) {
+      onToast("error", error instanceof Error ? error.message : "Codex 改进任务启动失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const visibleBreakdowns = importedBatches.map((artifact) => ({ source: artifact, output: breakdownFor(artifact) }))
+    .filter((item): item is { source: WritingArtifactView; output: WritingArtifactView } => Boolean(item.output));
+  const availableEpisodes = [...new Set(visibleBreakdowns.flatMap((item) => breakdownEpisodeNumbers(item.output)))].sort((left, right) => left - right);
   const activeEpisode = selectedEpisode && availableEpisodes.includes(selectedEpisode) ? selectedEpisode : availableEpisodes[0] ?? null;
-  const episodeShots = storyboardShots.filter((shot) => shot.episodeNumber === activeEpisode).sort((left, right) => left.shotNumber - right.shotNumber);
+  const activeBreakdown = activeEpisode == null ? null : visibleBreakdowns.find((item) => breakdownEpisodeNumbers(item.output).includes(activeEpisode)) ?? null;
+  const episodeShots = activeEpisode != null && activeBreakdown ? shotsForBreakdownEpisode(activeBreakdown.output, activeEpisode) : [];
 
   return (
-    <div className="writing-workbench script-pipeline-workbench">
-      <section className="writing-hero script-pipeline-hero">
-        <div className="writing-hero-copy">
-          <span className="writing-kicker"><Upload size={14} /> 剧本转分镜</span>
-          <h2>上传成稿，直接进入故事板与视频</h2>
-          <p>系统只做集数识别、连续五集归档和格式适配，不再生成、续写或审改剧情。</p>
-        </div>
-        <div className="writing-hero-stat"><strong>{recognizedEpisodes.length}</strong><span>{usesOverseasWorkflow ? "已识别集数" : "已识别剧本"}</span></div>
-      </section>
-
-      <section className="script-pipeline-steps" aria-label="剧本转分镜流程">
-        <span><b>1</b> 上传剧本</span><ArrowRight size={15} />
-        <span><b>2</b> 按集归档</span><ArrowRight size={15} />
-        <span><b>3</b> 选择 15 / 30 秒</span><ArrowRight size={15} />
-        <span><b>4</b> 自动关联故事板与视频</span>
+    <div className={`writing-workbench script-pipeline-workbench pipeline-${view}`}>
+      {view === "writing" && <section className="prompt-output-root-bar" aria-label="分镜提示词存放目录">
+        <div><strong>分镜提示词存放目录</strong><small>拆镜完成后按十集分组写入当前项目目录。</small></div>
+        <span><input value={promptOutputRoot} onChange={(event) => setPromptOutputRoot(event.target.value)} placeholder="/Volumes/Six/项目/分镜提示词" /><button type="button" disabled={busy === "choose-prompt-output-root"} onClick={() => void choosePromptOutputRoot()}><FolderOpen size={14} />选择</button></span>
+        <button type="button" className="primary-button" disabled={busy === "save-prompt-output-root"} onClick={() => void savePromptOutputRoot()}>{busy === "save-prompt-output-root" ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}保存目录</button>
+      </section>}
+      <section className="script-pipeline-steps" aria-label="整剧资产与分镜流程">
+        <span><b>1</b> 导入剧本或拆镜提示词</span><ArrowRight size={15} />
+        <span><b>2</b> 选择 15 / 30 秒分镜</span><ArrowRight size={15} />
+        <span><b>3</b> 进入故事板与视频</span>
       </section>
 
       {usesOverseasWorkflow && <section className="writing-card overseas-development-card" aria-label="中文开发稿回填状态">
@@ -1105,7 +2292,7 @@ function ScriptPipelineWorkbench({
 
       {usesOverseasWorkflow && <section className="writing-card project-asset-library-summary" aria-label="项目资产库">
         <div className="section-title">
-          <div><p className="eyebrow">中文开发稿 · 资产回填结果</p><h3>项目资产库</h3></div>
+          <div><p className="eyebrow">全文抽取 · 资产回填结果</p><h3>全剧项目资产库</h3></div>
           <span className={`status-badge ${projectAssetPlan ? "status-success" : "status-warning"}`}>
             {projectAssetPlan ? `${projectAssetPlan.summary.assetCount} 项 / ${projectAssetPlan.summary.variantCount} 变体` : "尚未建立"}
           </span>
@@ -1121,11 +2308,10 @@ function ScriptPipelineWorkbench({
             {assetCounts.needsReference > 0 && <span>{assetCounts.needsReference} 个变体需身份参考</span>}
           </div>
           <div className="project-asset-name-groups">
-            {(["character_individual", "character_ensemble", "scene", "prop"] as const).map((kind) => {
+            {(["character_individual", "character_ensemble", "crowd", "scene", "prop"] as const).map((kind) => {
               const items = projectAssetDefinitions.filter((item) => item.kind === kind);
-              if (!items.length) return null;
-              const label = kind === "character_individual" ? "单人人设" : kind === "character_ensemble" ? "同工种群像" : kind === "scene" ? "场景" : "道具";
-              return <div key={kind}><strong>{label} · {items.length}</strong><p>{items.map((item) => item.canonicalName).join("、")}</p></div>;
+              const label = kind === "character_individual" ? "全剧具名人物" : kind === "character_ensemble" ? "工种/身份群像" : kind === "crowd" ? "普通群众" : kind === "scene" ? "全剧场景" : "全剧道具";
+              return <div key={kind}><strong>{label} · {items.length}</strong><p>{items.length ? items.map((item) => item.canonicalName).join("、") : "本轮全文未提取到此类资产"}</p></div>;
             })}
           </div>
           <div className="asset-library-footer">
@@ -1135,33 +2321,223 @@ function ScriptPipelineWorkbench({
         </> : <div className="storyboard-prompt-empty"><Database size={26} /><strong>资产计划尚未回填</strong><p>先识别上方中文开发稿，系统会建立单人人设、职业群像、场景和道具。</p></div>}
       </section>}
 
-      <section className="writing-card script-import-card">
-        <div className="section-title">
-          <div><p className="eyebrow">{usesOverseasWorkflow ? "英文执行稿 · 尚未提供" : "只接收你的正式成稿"}</p><h3>{usesOverseasWorkflow ? "上传英文执行稿目录或 ZIP" : "上传剧本目录或 ZIP"}</h3></div>
-          <span className="status-badge status-success">TXT · MD · DOCX</span>
+      <section className="writing-card pipeline-asset-handoff" aria-label="导入剧本或拆镜提示词并生成资产">
+        <div className="pipeline-asset-handoff-copy">
+          <span className="pipeline-asset-handoff-icon"><Library size={19} /></span>
+          <div><p className="eyebrow">剧本 / 拆镜提示词 → 资产库</p><h3>导入后自动生成资产清单</h3><small>可一次上传1集、多集，或直接选择整个剧本文件夹；识别到的每集都会立即进入拆镜流程。</small></div>
         </div>
-        <label>
-          本机剧本路径
-          <div className="path-input script-path-input">
-            <input value={scriptPath} onChange={(event) => setScriptPath(event.target.value)} placeholder={usesOverseasWorkflow ? "选择 scripts_en 目录、英文执行稿文件或 ZIP" : "例如：/项目/剧本 或 /项目/剧本.zip"} />
-            <button
-              type="button"
-              disabled={busy === "choose-script-directory"}
-              onClick={() => void chooseScriptDirectory()}
-            >
-              {busy === "choose-script-directory" ? <LoaderCircle className="spin" size={15} /> : <FolderOpen size={15} />}
-              {busy === "choose-script-directory" ? "选择中…" : "选择文件夹"}
-            </button>
-          </div>
-        </label>
-        <div className="script-import-actions">
-          <button type="button" className="primary-button" disabled={!scriptPath.trim() || busy === "import"} onClick={() => void importScripts()}>
-            {busy === "import" ? <LoaderCircle className="spin" size={15} /> : <FolderOpen size={15} />} 识别并按集归档
-          </button>
-          <small>可一集一个文件，也可在同一文件中用“第1集 / EP001”分段；同集存在 V1、V2 等版本时只导入最高版本，没有版本号时按文件更新时间选择；每连续 5 集自动组成一个可转分镜批次。</small>
+        <div className="pipeline-asset-handoff-controls">
+          <button type="button" className="secondary-button" disabled={busy === "asset-source-upload-script"} onClick={() => compactScriptInputRef.current?.click()}>{busy === "asset-source-upload-script" ? <LoaderCircle className="spin" size={14} /> : <Upload size={14} />}选择剧本或拆镜提示词</button>
+          <button type="button" className="secondary-button" disabled={busy === "choose-script-directory"} onClick={() => void chooseScriptDirectory()}>{busy === "choose-script-directory" ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />}选择文件夹</button>
+          <input ref={compactScriptInputRef} className="asset-source-file-input" type="file" accept=".txt,.md,.docx,.zip" multiple onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void uploadAssetWorkflowSources("script", files); }} />
+          <button type="button" className="primary-button" disabled={!scriptPath.trim() || busy === "import"} onClick={() => void importScripts()}>{busy === "import" ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}导入并提取资产</button>
+          <button type="button" className="asset-library-link" onClick={onOpenAssetLibrary}>打开资产库 <ArrowRight size={13} /></button>
         </div>
-        {pendingEpisodes.length > 0 && <div className="writing-notice"><AlertTriangle size={16} /><div><strong>有未满 5 集的批次</strong><p>已保存 EP{pendingEpisodes.map((episode) => String(episode).padStart(3, "0")).join("、EP")}；补齐同组剧本后再次导入即可。</p></div></div>}
+        <div className="pipeline-asset-handoff-status">
+          <span className={scriptPath ? "has-source" : ""}>{scriptPath || "尚未选择文件"}</span>
+          <small>{assetExtractionRun ? assetExtractionRun.status === "awaiting_confirmation" ? "资产清单已生成，去资产库确认" : assetExtractionRun.status === "applied" ? "资产清单已进入资产库" : assetExtractionRun.status === "failed" ? "提取失败，可在资产库重试" : `正在提取 ${assetExtractionRun.progressCurrent}/${assetExtractionRun.progressTotal} 集` : "导入后会后台提取，不在本页展开文档内容。"}</small>
+        </div>
       </section>
+
+      <section className="writing-card script-import-card asset-workflow-import-card">
+        <div className="section-title">
+          <div><p className="eyebrow">双来源导入 · 可只传一种</p><h3>原著/网文 + 正式剧本</h3></div>
+          <span className="status-badge status-success">不可变快照 · SHA-256</span>
+        </div>
+        <div className="asset-source-slots">
+          <div
+            className={`asset-source-slot asset-source-dropzone ${assetSourceDragTarget === "novel" ? "is-dragging" : ""}`}
+            onDragEnter={(event) => { event.preventDefault(); setAssetSourceDragTarget("novel"); }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => setAssetSourceDragTarget(null)}
+            onDrop={(event) => dropAssetWorkflowSources("novel", event)}
+          >
+            <span><BookOpen size={16} /><strong>原著 / 网文</strong><small>补充外貌、性格、关系与成长底盘</small></span>
+            <button type="button" className="asset-source-drop-button" disabled={busy === "asset-source-upload-novel"} onClick={() => novelSourceInputRef.current?.click()}>
+              {busy === "asset-source-upload-novel" ? <LoaderCircle className="spin" size={20} /> : <Upload size={20} />}
+              <strong>选择原著文件</strong><small>或把一个 TXT、MD、DOCX 文件拖到这里</small>
+            </button>
+            <input ref={novelSourceInputRef} className="asset-source-file-input" type="file" accept=".txt,.md,.docx" onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void uploadAssetWorkflowSources("novel", files); }} />
+            <p className={`asset-source-selected ${novelPath ? "has-source" : ""}`}>{novelPath || "尚未选择原著文件"}</p>
+            <details className="asset-source-path-details"><summary>使用本机绝对路径</summary><input value={novelPath} onChange={(event) => setNovelPath(event.target.value)} placeholder="TXT、MD 或 DOCX 单文件绝对路径" /></details>
+          </div>
+          <div
+            className={`asset-source-slot asset-source-dropzone ${assetSourceDragTarget === "script" ? "is-dragging" : ""}`}
+            onDragEnter={(event) => { event.preventDefault(); setAssetSourceDragTarget("script"); }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => setAssetSourceDragTarget(null)}
+            onDrop={(event) => dropAssetWorkflowSources("script", event)}
+          >
+            <span><FileText size={16} /><strong>正式剧本</strong><small>决定实际出场、集场、服装阶段与已演状态</small></span>
+            <button type="button" className="asset-source-drop-button" disabled={busy === "asset-source-upload-script"} onClick={() => scriptSourceInputRef.current?.click()}>
+              {busy === "asset-source-upload-script" ? <LoaderCircle className="spin" size={20} /> : <Upload size={20} />}
+              <strong>选择剧本文件</strong><small>单集、多集均可；支持 TXT、MD、DOCX、ZIP</small>
+            </button>
+            <input ref={scriptSourceInputRef} className="asset-source-file-input" type="file" accept=".txt,.md,.docx,.zip" multiple onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void uploadAssetWorkflowSources("script", files); }} />
+            <div className="asset-source-folder-row">
+              <p className={`asset-source-selected ${scriptPath ? "has-source" : ""}`}>{scriptPath || "尚未选择正式剧本"}</p>
+              <button type="button" className="secondary-button" disabled={busy === "choose-script-directory"} onClick={() => void chooseScriptDirectory()}>
+                {busy === "choose-script-directory" ? <LoaderCircle className="spin" size={15} /> : <FolderOpen size={15} />}选择文件夹
+              </button>
+            </div>
+            <details className="asset-source-path-details"><summary>使用本机绝对路径</summary><input value={scriptPath} onChange={(event) => setScriptPath(event.target.value)} placeholder="TXT、MD、DOCX、目录或 ZIP" /></details>
+          </div>
+        </div>
+        <div className="script-import-actions">
+          <button type="button" className="primary-button" disabled={(!scriptPath.trim() && !novelPath.trim()) || busy === "asset-workflow-start"} onClick={() => void startAssetWorkflow()}>
+            {busy === "asset-workflow-start" ? <LoaderCircle className="spin" size={15} /> : <Sparkles size={15} />} 分析整剧资料与资产
+          </button>
+          <small>小说按章节、剧本按集增量缓存；双来源冲突会并列显示，身份、年龄段、疤痕/伤残、时代或同名异人未解决时不能进入生图。</small>
+        </div>
+        {pendingEpisodes.length > 0 && <div className="writing-notice"><AlertTriangle size={16} /><div><strong>有旧版未成组的导入记录</strong><p>EP{pendingEpisodes.map((episode) => String(episode).padStart(3, "0")).join("、EP")} 来自旧版“满5集才可拆镜”规则；重新导入这些单集或它们所在文件夹即可立即拆镜。</p></div></div>}
+      </section>
+
+      {assetWorkflowRun && <section className="writing-card asset-workflow-card" aria-label="整剧资产工作流">
+        <div className="section-title">
+          <div><p className="eyebrow">工作流 {assetWorkflowRun.id.slice(0, 8)}</p><h3>{({
+            analyzing: "正在分析全文与证据",
+            awaiting_plan_confirmation: "第一次确认：资料与方案",
+            generating_gate_assets: "正在生成身份卡与场景锚点",
+            awaiting_gate_confirmation: "第二次确认：脸与场景风格",
+            generating_library: "正在批量生产资料库",
+            completed: "整剧资料库已完成",
+            needs_attention: "部分资产需要人工处理",
+            failed: "整剧资产工作流失败",
+          } as Record<ProjectAssetWorkflowRun["status"], string>)[assetWorkflowRun.status]}</h3></div>
+          <span className={`status-badge ${assetWorkflowRun.status === "completed" ? "status-success" : assetWorkflowRun.status === "failed" || assetWorkflowRun.status === "needs_attention" ? "status-error" : "status-warning"}`}>{assetWorkflowRun.status}</span>
+        </div>
+        {assetWorkflowRun.status === "analyzing" && <div className="asset-extraction-progress">
+          <div><span style={{ width: `${Math.round(assetWorkflowRun.progress.analysisCurrent / Math.max(1, assetWorkflowRun.progress.analysisTotal) * 100)}%` }} /></div>
+          <small>先建立章节/集数证据索引，再由 Codex 后台运行时补全结构化人物小传。</small>
+        </div>}
+        {assetWorkflowRun.errorMessage && <div className="writing-blocker"><AlertTriangle size={16} /><div><strong>当前步骤未完成</strong><p>{assetWorkflowRun.errorMessage}</p></div>{assetWorkflowRun.status === "failed" && <button type="button" className="secondary-button" disabled={busy === "asset-workflow-retry"} onClick={() => void retryAssetWorkflow()}><RefreshCw size={14} />重新分析</button>}</div>}
+        {assetWorkflowRun.plan && <>
+          <div className="asset-workflow-summary">
+            <span><Users size={14} />{assetWorkflowRun.plan.biographies.length} 位具名人物</span>
+            <span><Layers3 size={14} />{assetWorkflowRun.plan.wardrobePhases.length} 个换装阶段</span>
+            <span>{assetWorkflowRun.plan.extractionPreview.summary.animalCount} 个动物</span>
+            <span>{assetWorkflowRun.plan.extractionPreview.summary.sceneCount} 个场景</span>
+            <span>{assetWorkflowRun.plan.extractionPreview.summary.propCount} 个道具</span>
+            <span className={assetWorkflowRun.plan.sourceConflicts.some((item) => item.blocking && !item.resolution) ? "has-conflict" : ""}>{assetWorkflowRun.plan.sourceConflicts.length} 项来源冲突</span>
+          </div>
+          {assetWorkflowRun.status === "awaiting_plan_confirmation" && <>
+            <div className="visual-contract-editor">
+              <div><strong>项目视觉合同 v{assetWorkflowRun.plan.visualContract.version}</strong><small>所有人物、动物、场景和道具提示词均由此合同与剧情证据编译。</small></div>
+              <label>时代<input value={assetWorkflowRun.plan.visualContract.era} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, visualContract: { ...plan.visualContract, era: event.target.value } }))} /></label>
+              <label>地域<input value={assetWorkflowRun.plan.visualContract.region} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, visualContract: { ...plan.visualContract, region: event.target.value } }))} /></label>
+              <label className="wide">用户补充<textarea rows={2} value={assetWorkflowRun.plan.visualContract.userNotes} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, visualContract: { ...plan.visualContract, userNotes: event.target.value } }))} /></label>
+            </div>
+            <div className="asset-workflow-tabs" role="tablist">
+              {(["biographies", "wardrobe", "animals", "scenes", "props", "conflicts"] as const).map((tab) => <button type="button" role="tab" aria-selected={assetWorkflowTab === tab} className={assetWorkflowTab === tab ? "active" : ""} key={tab} onClick={() => setAssetWorkflowTab(tab)}>{({ biographies: "人物小传", wardrobe: "换装阶段", animals: "动物", scenes: "场景", props: "道具", conflicts: "来源冲突" } as const)[tab]}</button>)}
+            </div>
+            <div className="asset-workflow-plan-editor">
+              {assetWorkflowTab === "biographies" && assetWorkflowRun.plan.biographies.map((biography) => <article key={biography.id} className={biography.status === "conflict" ? "has-conflict" : ""}>
+                <header><input value={biography.canonicalName} onChange={(event) => { const previous = biography.canonicalName; const next = event.target.value; updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, canonicalName: next } : item), extractionPreview: { ...plan.extractionPreview, items: plan.extractionPreview.items.map((item) => item.kind === "character_individual" && item.canonicalName === previous ? { ...item, canonicalName: next } : item) } })); }} /><span>{biography.tier === "hero" ? "主要" : "配角"} · {Math.round(biography.confidence * 100)}%</span></header>
+                <div className="biography-fields"><label>年龄<input value={biography.age.label} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, age: { ...item.age, label: event.target.value, provisional: true } } : item) }))} /></label><label>性别<select value={biography.gender} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, gender: event.target.value as typeof item.gender } : item) }))}><option value="female">女</option><option value="male">男</option><option value="unknown">待确认</option><option value="nonbinary">其他</option></select></label><label>人物层级<select value={biography.tier} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, tier: event.target.value as typeof item.tier } : item), extractionPreview: { ...plan.extractionPreview, items: plan.extractionPreview.items.map((item) => item.kind === "character_individual" && item.canonicalName === biography.canonicalName ? { ...item, tier: event.target.value as typeof item.tier } : item) } }))}><option value="hero">主要</option><option value="supporting">配角</option><option value="background">背景</option></select></label></div>
+                <label>别名（顿号分隔）<input value={biography.aliases.join("、")} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, aliases: event.target.value.split(/[、,，]/).map((value) => value.trim()).filter(Boolean) } : item) }))} /></label>
+                <label>剧情定位<textarea rows={2} value={biography.storyRole} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, storyRole: event.target.value } : item) }))} /></label>
+                <label>身份生图不可变项<textarea rows={2} value={biography.immutableGenerationTraits.join("、")} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, biographies: plan.biographies.map((item) => item.id === biography.id ? { ...item, immutableGenerationTraits: event.target.value.split(/[、,，]/).map((value) => value.trim()).filter(Boolean) } : item) }))} /></label>
+                <small>{biography.evidenceIds.length} 条证据 · 首次 {biography.firstAppearance.episodeNumber ? `EP${biography.firstAppearance.episodeNumber}` : biography.firstAppearance.chapterNumber ? `第${biography.firstAppearance.chapterNumber}章` : "待确认"}</small>
+              </article>)}
+              {assetWorkflowTab === "wardrobe" && assetWorkflowRun.plan.wardrobePhases.map((phase) => {
+                const character = assetWorkflowRun.plan!.biographies.find((item) => item.stableCharacterId === phase.characterId);
+                return <article key={phase.id}><header><strong>{character?.canonicalName ?? "未知角色"}</strong><input value={phase.label} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, label: event.target.value } : item) }))} /></header><label>触发点<textarea rows={2} value={phase.trigger} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, trigger: event.target.value } : item) }))} /></label><div className="biography-fields"><label>配色<input value={phase.palette.join("、")} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, palette: event.target.value.split(/[、,，]/).map((value) => value.trim()).filter(Boolean) } : item) }))} /></label><label>天然/项目面料<input value={phase.materials.join("、")} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, materials: event.target.value.split(/[、,，]/).map((value) => value.trim()).filter(Boolean) } : item) }))} /></label><label>拼色比例<input value={phase.colorBlockingRatio} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, colorBlockingRatio: event.target.value } : item) }))} /></label><label>磨损尺度<select value={phase.wearScale} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, wardrobePhases: plan.wardrobePhases.map((item) => item.id === phase.id ? { ...item, wearScale: event.target.value as typeof item.wearScale } : item) }))}><option value="pristine">崭新</option><option value="clean">干净完整</option><option value="light_wear">轻微磨损</option><option value="moderate_wear">中等磨损</option></select></label></div><div className="wardrobe-phase-meta"><span>{phase.resourceLevel}</span><span>{phase.episodeRange.start ? `EP${phase.episodeRange.start}–${phase.episodeRange.end}` : "章级暂定"}</span></div></article>;
+              })}
+              {(["animals", "scenes", "props"] as const).includes(assetWorkflowTab as "animals" | "scenes" | "props") && (() => {
+                const kind = assetWorkflowTab === "animals" ? "animal" : assetWorkflowTab === "scenes" ? "scene" : "prop";
+                return assetWorkflowRun.plan!.extractionPreview.items.filter((item) => item.kind === kind).map((item) => {
+                  const anchorFront = item.kind === "scene" ? item.variants.find((variant) => variant.selected && variant.sceneProfile?.viewRole === "front" && variant.sceneProfile.parentVariantKey === null) : null;
+                  const anchorKeys = anchorFront?.sceneProfile ? item.variants.filter((variant) => variant.selected && variant.sceneProfile?.lightPeriod === anchorFront.sceneProfile!.lightPeriod && ["front", "reverse"].includes(variant.sceneProfile.viewRole)).map((variant) => variant.key) : [];
+                  const anchorSelected = anchorKeys.length > 0 && anchorKeys.every((key) => assetWorkflowRun.plan!.selectedSceneAnchorVariantKeys.includes(key));
+                  return <article key={item.key}><header className="asset-catalog-header"><label className="asset-plan-select"><input type="checkbox" checked={item.selected} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, selectedAssetKeys: event.target.checked ? [...new Set([...plan.selectedAssetKeys, item.key])] : plan.selectedAssetKeys.filter((key) => key !== item.key), extractionPreview: { ...plan.extractionPreview, items: plan.extractionPreview.items.map((candidate) => candidate.key === item.key ? { ...candidate, selected: event.target.checked } : candidate) } }))} />生图</label><input value={item.canonicalName} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, extractionPreview: { ...plan.extractionPreview, items: plan.extractionPreview.items.map((candidate) => candidate.key === item.key ? { ...candidate, canonicalName: event.target.value } : candidate) } }))} /><span>{item.variants.filter((variant) => variant.selected).length} 张</span></header><label>别名<input value={item.aliases.join("、")} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, extractionPreview: { ...plan.extractionPreview, items: plan.extractionPreview.items.map((candidate) => candidate.key === item.key ? { ...candidate, aliases: event.target.value.split(/[、,，]/).map((value) => value.trim()).filter(Boolean) } : candidate) } }))} /></label>{item.kind === "scene" && anchorKeys.length > 0 && <label className="asset-plan-select"><input type="checkbox" checked={anchorSelected} onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, selectedSceneAnchorVariantKeys: event.target.checked ? [...new Set([...plan.selectedSceneAnchorVariantKeys, ...anchorKeys])].slice(0, 6) : plan.selectedSceneAnchorVariantKeys.filter((key) => !anchorKeys.includes(key)) }))} />作为正反面风格锚点</label>}<p>{item.description}</p><small>{item.evidence[0] || "等待证据"}</small></article>;
+                });
+              })()}
+              {assetWorkflowTab === "conflicts" && (assetWorkflowRun.plan.sourceConflicts.length ? assetWorkflowRun.plan.sourceConflicts.map((conflict) => <article key={conflict.id} className={conflict.blocking && !conflict.resolution ? "has-conflict" : ""}><header><strong>{conflict.field}</strong><span>{conflict.blocking ? "阻断" : "提示"}</span></header><p>{conflict.description}</p><label>处理结论<input value={conflict.resolution ?? ""} placeholder="填写采用哪条证据及原因" onChange={(event) => updateAssetWorkflowPlan((plan) => ({ ...plan, sourceConflicts: plan.sourceConflicts.map((item) => item.id === conflict.id ? { ...item, resolution: event.target.value || null } : item) }))} /></label></article>) : <div className="storyboard-prompt-empty"><Check size={24} /><strong>没有来源冲突</strong><p>正式剧本与原著证据可以按权威规则合并。</p></div>)}
+            </div>
+            <div className="asset-library-footer"><small>第一次确认后，会并行启动人物身份卡串行队列和场景锚点双并发队列。</small><button type="button" className="secondary-button" disabled={busy === "asset-workflow-save"} onClick={() => void saveAssetWorkflowPlan()}>{busy === "asset-workflow-save" ? <LoaderCircle className="spin" size={14} /> : <Database size={14} />}保存工作稿</button><button type="button" className="primary-button" disabled={busy === "asset-workflow-confirm-plan" || assetWorkflowRun.plan.sourceConflicts.some((item) => item.blocking && !item.resolution)} onClick={() => void confirmAssetWorkflowPlan()}>{busy === "asset-workflow-confirm-plan" ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}确认资料与方案</button></div>
+          </>}
+          {["generating_gate_assets", "awaiting_gate_confirmation"].includes(assetWorkflowRun.status) && <div className="asset-gate-panel">
+            <div><strong>身份角色卡</strong><span>{assetWorkflowRun.progress.identityReady}/{assetWorkflowRun.progress.identityTotal}</span><small>所有正式命名人物，固定 1672×941 角色资产板</small></div>
+            <div><strong>代表场景锚点</strong><span>{assetWorkflowRun.progress.sceneAnchorReady}/{assetWorkflowRun.progress.sceneAnchorTotal}</span><small>正反面与现有场景合同一致</small></div>
+            <div className="asset-library-footer"><button type="button" className="secondary-button" onClick={onOpenAssetLibrary}><ImagePlus size={14} />逐项查看 / 替换脸 / 审核场景</button>{assetWorkflowRun.status === "awaiting_gate_confirmation" && <button type="button" className="primary-button" disabled={busy === "asset-workflow-confirm-gate"} onClick={() => void confirmAssetWorkflowGate()}>{busy === "asset-workflow-confirm-gate" ? <LoaderCircle className="spin" size={14} /> : <ShieldCheck size={14} />}确认全部身份与场景风格</button>}</div>
+          </div>}
+          {["generating_library", "completed", "needs_attention"].includes(assetWorkflowRun.status) && <div className="asset-library-generation-panel"><div className="asset-extraction-progress"><div><span style={{ width: `${Math.round(assetWorkflowRun.progress.libraryReady / Math.max(1, assetWorkflowRun.progress.libraryTotal) * 100)}%` }} /></div><small>资料库 {assetWorkflowRun.progress.libraryReady}/{assetWorkflowRun.progress.libraryTotal} 张就绪；单项失败不会拖垮整批。</small></div><div className="asset-library-footer"><button type="button" className="secondary-button" onClick={onOpenAssetLibrary}><Library size={14} />打开资料库</button>{assetWorkflowRun.status === "needs_attention" && <button type="button" className="primary-button" disabled={busy === "asset-workflow-retry"} onClick={() => void retryAssetWorkflow()}><RefreshCw size={14} />执行一次定点返工</button>}</div></div>}
+        </>}
+      </section>}
+
+      {!assetWorkflowRun && assetExtractionRun && <section className="writing-card whole-series-asset-extraction" aria-label="整剧资产抽取">
+        <div className="section-title">
+          <div>
+            <p className="eyebrow">整剧级资产预生产</p>
+            <h3>{assetExtractionRun.status === "queued" ? "等待抽取" : assetExtractionRun.status === "extracting" ? "正在抽取全部剧本" : assetExtractionRun.status === "awaiting_confirmation" ? "资产清单待确认" : assetExtractionRun.status === "applied" ? "资产清单已应用" : "资产抽取失败"}</h3>
+          </div>
+          <span className={`status-badge ${assetExtractionRun.status === "failed" ? "status-error" : assetExtractionRun.status === "applied" ? "status-success" : "status-warning"}`}>
+            {assetExtractionRun.progressCurrent}/{assetExtractionRun.progressTotal} 集
+          </span>
+        </div>
+        {["queued", "extracting"].includes(assetExtractionRun.status) && <div className="asset-extraction-progress">
+          <div><span style={{ width: `${Math.round(assetExtractionRun.progressCurrent / Math.max(1, assetExtractionRun.progressTotal) * 100)}%` }} /></div>
+          <small>按单集校验和增量抽取；未改动集直接读取缓存。</small>
+        </div>}
+        {assetExtractionRun.status === "failed" && <div className="writing-blocker">
+          <AlertTriangle size={16} /><div><strong>抽取未完成</strong><p>{assetExtractionRun.errorMessage}</p></div>
+          <button type="button" className="secondary-button" onClick={async () => {
+            await api(`/api/projects/${project.id}/asset-extractions/${assetExtractionRun.id}/retry`, { method: "POST", body: JSON.stringify({}) });
+            await refreshAssetExtraction(assetExtractionRun.id);
+          }}><RefreshCw size={14} />重试</button>
+        </div>}
+        {assetExtractionRun.preview && <>
+          <div className="development-asset-summary whole-series-summary">
+            <span>{assetExtractionRun.preview.summary.episodeCount} 集</span>
+            <span>{assetExtractionRun.preview.summary.characterCount} 个角色/群像</span>
+            <span>{assetExtractionRun.preview.summary.wardrobeCount} 套服装</span>
+            <span>{assetExtractionRun.preview.summary.animalCount} 个动物</span>
+            <span>{assetExtractionRun.preview.summary.sceneCount} 个场景</span>
+            <span>{assetExtractionRun.preview.summary.propCount} 个道具</span>
+            <strong>预计 {assetExtractionRun.preview.items.filter((item) => item.selected).flatMap((item) => item.variants).filter((variant) => variant.selected).length} 张图</strong>
+          </div>
+          {assetExtractionRun.status === "awaiting_confirmation" && <div className="asset-extraction-editor-actions">
+            <button type="button" className="secondary-button" disabled={assetMergeSelection.length < 2} onClick={mergeExtractionItems}><Layers3 size={14} />合并所选（{assetMergeSelection.length}）</button>
+            <button type="button" className="primary-button" disabled={busy === "asset-extraction-confirm"} onClick={() => void confirmAssetExtraction()}>
+              {busy === "asset-extraction-confirm" ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}确认并应用资产计划
+            </button>
+          </div>}
+          <div className="asset-extraction-groups">
+            {(["character_individual", "character_ensemble", "crowd", "animal", "scene", "prop"] as const).map((kind) => {
+              const items = assetExtractionRun.preview!.items.filter((item) => item.kind === kind);
+              if (!items.length) return null;
+              const label = kind === "character_individual" ? "角色与服装" : kind === "character_ensemble" ? "职业群像" : kind === "crowd" ? "群众" : kind === "animal" ? "动物" : kind === "scene" ? "场景" : "道具";
+              return <details key={kind} open={kind === "character_individual"} className="asset-extraction-kind">
+                <summary><strong>{label}</strong><small>{items.length} 项 / {items.flatMap((item) => item.variants).length} 张</small></summary>
+                <div className="asset-extraction-item-list">
+                  {items.map((item) => <article key={item.key} className={!item.selected ? "disabled" : ""}>
+                    <header>
+                      <label className="asset-item-check"><input type="checkbox" checked={item.selected} disabled={assetExtractionRun.status !== "awaiting_confirmation"} onChange={(event) => updateExtractionPreview((all) => all.map((candidate) => candidate.key === item.key ? { ...candidate, selected: event.target.checked } : candidate))} /></label>
+                      {assetExtractionRun.status === "awaiting_confirmation" ? <input className="asset-name-input" value={item.canonicalName} onChange={(event) => updateExtractionPreview((all) => all.map((candidate) => candidate.key === item.key ? { ...candidate, canonicalName: event.target.value } : candidate))} /> : <strong>{item.canonicalName}</strong>}
+                      {assetExtractionRun.status === "awaiting_confirmation" && <label className="asset-merge-check"><input type="checkbox" checked={assetMergeSelection.includes(item.key)} onChange={(event) => setAssetMergeSelection((current) => event.target.checked ? [...current, item.key] : current.filter((key) => key !== item.key))} />合并</label>}
+                      <small>EP{[...new Set(item.occurrences.map((occurrence) => occurrence.episodeNumber))].sort((a, b) => a - b).map((episode) => String(episode).padStart(2, "0")).join("、EP")}</small>
+                    </header>
+                    {assetExtractionRun.status === "awaiting_confirmation" ? <textarea rows={2} value={item.description} onChange={(event) => updateExtractionPreview((all) => all.map((candidate) => candidate.key === item.key ? { ...candidate, description: event.target.value } : candidate))} /> : <p>{item.description}</p>}
+                    <div className="asset-extraction-variants">
+                      {item.variants.map((variant) => <label key={variant.key}>
+                        <input type="checkbox" checked={variant.selected} disabled={assetExtractionRun.status !== "awaiting_confirmation" || !item.selected} onChange={(event) => updateExtractionPreview((all) => all.map((candidate) => candidate.key === item.key ? { ...candidate, variants: candidate.variants.map((entry) => entry.key === variant.key ? { ...entry, selected: event.target.checked } : entry) } : candidate))} />
+                        <span>{variant.variantType === "identity" ? "身份" : variant.variantType === "look" ? "服装" : variant.variantType === "state" ? "状态" : "变体"}</span>
+                        {assetExtractionRun.status === "awaiting_confirmation" ? <input value={variant.label} onChange={(event) => updateExtractionPreview((all) => all.map((candidate) => candidate.key === item.key ? { ...candidate, variants: candidate.variants.map((entry) => entry.key === variant.key ? { ...entry, label: event.target.value } : entry) } : candidate))} /> : <strong>{variant.label}</strong>}
+                      </label>)}
+                    </div>
+                    {assetExtractionRun.status === "awaiting_confirmation" && item.occurrences.length > 1 && <details className="asset-occurrence-editor"><summary>按场次拆分</summary>{item.occurrences.map((occurrence, index) => <button type="button" key={`${occurrence.variantKey}-${occurrence.episodeNumber}-${occurrence.sceneKey}`} onClick={() => splitExtractionOccurrence(item, index)}>EP{String(occurrence.episodeNumber).padStart(2, "0")} · {occurrence.sceneKey} 拆为新资产</button>)}</details>}
+                  </article>)}
+                </div>
+              </details>;
+            })}
+          </div>
+          {assetExtractionRun.status === "applied" && <div className="asset-library-footer">
+            <small>项目母资产已锁定；后续单集会优先复用，文字微调不会自动清图。</small>
+            <button type="button" className="primary-button" disabled={busy === "asset-extraction-generate"} onClick={() => void generateAppliedProjectAssets()}>{busy === "asset-extraction-generate" ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}一键生成选中资产</button>
+            <button type="button" className="secondary-button" onClick={onOpenAssetLibrary}><ImagePlus size={14} />打开完整资产库</button>
+          </div>}
+        </>}
+      </section>}
 
       <section className="writing-card shot-breakdown-module">
         <div className="shot-breakdown-head">
@@ -1176,23 +2552,40 @@ function ScriptPipelineWorkbench({
             const run = latestRunFor(artifact);
             const output = breakdownFor(artifact);
             const working = ["queued", "running", "validating"].includes(run?.status ?? "");
-            return <article key={artifact.id}>
-              <div><span>正式剧本</span><strong>{artifact.scopeKey}</strong></div>
-              <p>{output ? `${mode === "15s" ? "15 秒" : "30 秒"}提示词已关联故事板` : run?.status === "failed" ? friendlyBreakdownError(run.errorMessage) : working ? run?.progressMessage ?? "正在生成并校验" : "等待生成分镜提示词"}</p>
-              {output ? <div className="breakdown-batch-actions">
+            const expanded = expandedBreakdownBatchId === artifact.id;
+            const episodeCount = ((artifact.metadata?.episodeNumbers as number[] | undefined) ?? []).length;
+            return <article key={artifact.id} className={expanded ? "is-expanded" : ""}>
+              <div className="breakdown-batch-row">
+                <button type="button" className="breakdown-batch-toggle" aria-expanded={expanded} disabled={!output} onClick={() => output && setExpandedBreakdownBatchId(expanded ? null : artifact.id)}>
+                  <div className="breakdown-batch-title"><ChevronDown size={15} /><span>正式剧本</span><strong>{artifact.scopeKey}</strong></div>
+                  <p>{output ? `${mode === "15s" ? "15 秒" : "30 秒"}提示词已关联故事板 · 点击${expanded ? "收起" : "展开"}${episodeCount}集` : run?.status === "failed" ? friendlyBreakdownError(run.errorMessage) : working ? `${run?.progressMessage ?? "正在生成并校验"}${run?.estimatedShotCount ? ` · 预计 ${run.estimatedShotCount} 条 shot` : ""}` : "等待生成分镜提示词"}</p>
+                </button>
+                {output ? <div className="breakdown-batch-actions">
                 <button type="button" className="secondary-button" disabled={working || busy === `breakdown-${artifact.id}`} onClick={() => onOpenStoryboards(((artifact.metadata?.episodeNumbers as number[] | undefined) ?? [])[0])}>
                   <Film size={14} /> 查看故事板
                 </button>
                 <button type="button" className="primary-button remake-breakdown-button" disabled={working || busy === `breakdown-${artifact.id}`} onClick={() => openBreakdownRemake(artifact, output)}>
                   {busy === `breakdown-${artifact.id}` || working ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} 重制拆镜
                 </button>
-              </div> : <button type="button" className="primary-button" disabled={working || busy === `breakdown-${artifact.id}`} onClick={() => void startBreakdown(artifact)}>
+              </div> : <button type="button" className="primary-button" disabled={working || busy === `breakdown-${artifact.id}`} onClick={(event) => { event.stopPropagation(); void startBreakdown(artifact); }}>
                 {busy === `breakdown-${artifact.id}` || working ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}
                 {run?.status === "failed" ? "重新生成" : `生成 ${mode === "15s" ? "15 秒" : "30 秒"}分镜`}
               </button>}
+              </div>
+              {output && expanded && <div className="breakdown-episode-card-row">
+                {breakdownEpisodeNumbers(output).map((episodeNumber) => {
+                  const shots = shotsForBreakdownEpisode(output, episodeNumber);
+                  return <button type="button" key={episodeNumber} onClick={() => openEpisodeBreakdown(artifact, output, episodeNumber)}>
+                    <span>EP{String(episodeNumber).padStart(3, "0")}</span>
+                    <strong>{shots.length} 条 {mode === "30s" ? "30 秒" : "15 秒"} shot</strong>
+                    <small>{shots[0]?.title || "点击查看与修改拆镜"}</small>
+                    <PenLine size={14} />
+                  </button>;
+                })}
+              </div>}
             </article>;
           })}
-          {!importedBatches.length && <div className="storyboard-prompt-empty"><FileText size={26} /><strong>{usesOverseasWorkflow && developmentDocument ? "中文开发稿已回填，英文执行稿尚未导入" : "还没有完整剧本批次"}</strong><p>{usesOverseasWorkflow && developmentDocument ? "当前不会提前拆镜；英文台词本地化并通过与中文开发稿的一致性校验后，才进入自动分镜。" : "上传连续五集剧本后，这里会自动出现可生成的批次。"}</p></div>}
+          {!importedBatches.length && <div className="storyboard-prompt-empty"><FileText size={26} /><strong>{usesOverseasWorkflow && developmentDocument ? "中文开发稿已回填，英文执行稿尚未导入" : "还没有已识别的正式剧本"}</strong><p>{usesOverseasWorkflow && developmentDocument ? "当前不会提前拆镜；英文台词本地化并通过与中文开发稿的一致性校验后，才进入自动分镜。" : "上传1集、多集或选择整个文件夹后，这里会立即出现可生成的拆镜批次。"}</p></div>}
         </div>
       </section>
 
@@ -1217,6 +2610,43 @@ function ScriptPipelineWorkbench({
           </div>
         </> : <div className="storyboard-prompt-empty"><Layers3 size={28} /><strong>尚未生成分镜提示词</strong><p>选择上方批次生成后，提示词会自动进入故事板并继续关联视频。</p></div>}
       </section>
+      {episodeEditor && <div className="modal-backdrop" role="presentation" onMouseDown={() => busy ? undefined : setEpisodeEditor(null)}>
+        <section className="modal breakdown-episode-editor-modal" role="dialog" aria-modal="true" aria-labelledby="breakdown-episode-editor-title" onMouseDown={(event) => event.stopPropagation()}>
+          <div className="modal-head">
+            <div><p className="eyebrow">{episodeEditor.sourceArtifact.scopeKey}</p><h3 id="breakdown-episode-editor-title">EP{String(episodeEditor.episodeNumber).padStart(3, "0")} 拆镜提示词</h3><p>可直接查看或修改本集完整拆镜；关闭不会保存未提交的修改。</p></div>
+            <button type="button" className="icon-button" aria-label="关闭" disabled={Boolean(busy)} onClick={() => setEpisodeEditor(null)}><X size={17} /></button>
+          </div>
+          {episodeShotAnchors.length > 0 && <nav className="breakdown-shot-jump" aria-label="快速选择 Shot">
+            <span>快速定位</span>
+            <div>
+              {episodeShotAnchors.map((anchor) => <button
+                type="button"
+                key={`${anchor.shotNumber}-${anchor.start}`}
+                className={episodeEditor.activeShotNumber === anchor.shotNumber ? "active" : ""}
+                aria-pressed={episodeEditor.activeShotNumber === anchor.shotNumber}
+                title={anchor.heading}
+                onClick={() => jumpToEpisodeShot(anchor)}
+              >SHOT {String(anchor.shotNumber).padStart(2, "0")}</button>)}
+            </div>
+          </nav>}
+          <label className="breakdown-episode-text-label">本集拆镜正文
+            <textarea id="breakdown-episode-text" ref={episodeBreakdownTextRef} value={episodeEditor.text} onChange={(event) => setEpisodeEditor((current) => current ? { ...current, text: event.target.value } : null)} spellCheck={false} />
+          </label>
+          <section className="breakdown-codex-feedback">
+            <div><Sparkles size={16} /><div><strong>让 Codex 按意见改进本集</strong><small>提交后会调用 Seedance 2.5 30秒拆镜技能；其余四集保持原文不变。</small></div></div>
+            <textarea value={episodeEditor.feedback} onChange={(event) => setEpisodeEditor((current) => current ? { ...current, feedback: event.target.value } : null)} placeholder="例如：不要把尚未到场的人放进画面；保留原对白，把第3条的动物动作改得更符合剧情。" />
+            <button type="button" className="secondary-button" disabled={Boolean(busy) || !episodeEditor.feedback.trim()} onClick={() => void submitEpisodeBreakdownFeedback()}>
+              {busy === `improve-breakdown-episode-${episodeEditor.episodeNumber}` ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />} 提交改进意见
+            </button>
+          </section>
+          <footer className="breakdown-episode-editor-actions">
+            <small>{episodeEditor.text === episodeEditor.savedText ? "当前没有未保存修改" : "有未保存修改"}</small>
+            <button type="button" className="primary-button" disabled={Boolean(busy) || episodeEditor.text === episodeEditor.savedText} onClick={() => void saveEpisodeBreakdown()}>
+              {busy === `save-breakdown-episode-${episodeEditor.episodeNumber}` ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />} 保存修改
+            </button>
+          </footer>
+        </section>
+      </div>}
       {remakeDraft && <div className="modal-backdrop" role="presentation" onMouseDown={() => busy ? undefined : setRemakeDraft(null)}>
         <section className="modal breakdown-remake-modal" role="dialog" aria-modal="true" aria-labelledby="breakdown-remake-title" onMouseDown={(event) => event.stopPropagation()}>
           <div className="modal-head">
@@ -1225,22 +2655,33 @@ function ScriptPipelineWorkbench({
           </div>
           {mode === "30s" ? <>
             <div className="remake-preset-grid" role="group" aria-label="快速调整shot数量">
-              <button type="button" onClick={() => applyRemakeCountPreset(-1)}><Minus size={15} /><strong>整体更少</strong><small>每集减少 1 条</small></button>
-              <button type="button" onClick={() => applyRemakeCountPreset(0)}><RefreshCw size={15} /><strong>保持数量</strong><small>只重做节奏与内容</small></button>
-              <button type="button" onClick={() => applyRemakeCountPreset(1)}><Plus size={15} /><strong>整体更多</strong><small>每集增加 1 条</small></button>
+              <button type="button" className={remakeDraft.countMode === "adaptive" ? "active" : ""} onClick={() => applyRemakeCountPreset("adaptive")}><RefreshCw size={15} /><strong>自动重算</strong><small>按逐句口播与不可并行动作</small></button>
+              <button type="button" onClick={() => applyRemakeCountPreset(-1)}><Minus size={15} /><strong>整体更少</strong><small>切换为人工指定，每集少 1 条</small></button>
+              <button type="button" onClick={() => applyRemakeCountPreset(1)}><Plus size={15} /><strong>整体更多</strong><small>切换为人工指定，每集多 1 条</small></button>
             </div>
             <div className="remake-count-list">
-              <div className="remake-count-head"><span>集数</span><span>当前</span><span>目标 shot 数</span></div>
+              <div className="remake-count-head"><span>集数</span><span>当前</span><span>{remakeDraft.countMode === "adaptive" ? "自动重算" : "目标 shot 数"}</span></div>
               {remakeDraft.episodeNumbers.map((episode) => <div className="remake-count-row" key={episode}>
                 <strong>EP{String(episode).padStart(3, "0")}</strong>
                 <span>{remakeDraft.originalCounts[episode]} 条</span>
-                <div className="remake-count-stepper">
-                  <button type="button" aria-label={`减少EP${episode}的shot数量`} onClick={() => updateRemakeCount(episode, remakeDraft.targetCounts[episode] - 1)}><Minus size={13} /></button>
-                  <input aria-label={`EP${episode}目标shot数量`} type="number" min={1} value={remakeDraft.targetCounts[episode]} onChange={(event) => updateRemakeCount(episode, Number(event.target.value))} />
-                  <button type="button" aria-label={`增加EP${episode}的shot数量`} onClick={() => updateRemakeCount(episode, remakeDraft.targetCounts[episode] + 1)}><Plus size={13} /></button>
+                <div className="remake-count-stepper" title={remakeDraft.countMode === "adaptive" ? "修改数字会切换为人工指定条数" : undefined}>
+                  <button
+                    type="button"
+                    aria-label={`减少EP${episode}的shot数量`}
+                    disabled={remakeDraft.targetCounts[episode] <= remakeDraft.minimumCounts[episode]}
+                    onClick={() => updateRemakeCount(episode, remakeDraft.targetCounts[episode] - 1)}
+                  ><Minus size={13} /></button>
+                  <input aria-label={`EP${episode}目标shot数量`} type="number" min={remakeDraft.minimumCounts[episode]} max={Number.isFinite(remakeDraft.maximumCounts[episode]) ? remakeDraft.maximumCounts[episode] : undefined} value={remakeDraft.targetCounts[episode]} onChange={(event) => updateRemakeCount(episode, Number(event.target.value))} />
+                  <button
+                    type="button"
+                    aria-label={`增加EP${episode}的shot数量`}
+                    disabled={remakeDraft.targetCounts[episode] >= remakeDraft.maximumCounts[episode]}
+                    onClick={() => updateRemakeCount(episode, remakeDraft.targetCounts[episode] + 1)}
+                  ><Plus size={13} /></button>
                 </div>
               </div>)}
             </div>
+            <div className="writing-notice"><Gauge size={16} /><div><strong>{remakeDraft.countMode === "adaptive" ? "将按真实表演容量重新决定条数" : "已切换为人工指定条数"}</strong><p>{remakeDraft.countMode === "adaptive" ? "系统逐句计算角色真实口播，把走位、持物、表情和听者反应覆盖在对白中；只有追逐、攻防接触、关键揭示、结果读取与不可压缩的空间移动单独计时。项目目标时长不再强迫增加 shot。" : "人工数量仍会经过逐字台词下限和过载校验；如需系统重新判断，点“自动重算”。"}</p></div></div>
           </> : <div className="writing-notice"><CircleDot size={16} /><div><strong>15秒模式保持每集6条shot</strong><p>本次会按同一数量重新拆镜；如需自由调整条数，请切换到30秒模式。</p></div></div>}
           <label className="remake-note-label">补充调整要求（可选）
             <textarea rows={3} maxLength={1000} value={remakeDraft.note} onChange={(event) => setRemakeDraft({ ...remakeDraft, note: event.target.value })} placeholder="例如：前半段更紧凑；打斗不要拆碎；第3集的情绪反应保留长一些。" />
@@ -1261,9 +2702,12 @@ function ScriptPipelineWorkbench({
 export default function Home() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [activeSurface, setActiveSurface] = useState<"inspiration" | "writing" | "production" | "editing">("inspiration");
+  const [activeSurface, setActiveSurface] = useState<"knowledge" | "builder" | "tasks" | "writing" | "assets" | "production" | "editing">("tasks");
+  const [assetLibraryTab, setAssetLibraryTab] = useState<"catalog" | "generate" | "characters" | "scenes">("catalog");
+  const showLegacyProductionAssetPanel: boolean = false;
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const showLocalToast = useCallback((tone: "ok" | "error", text: string) => setToast({ tone, text }), []);
   const [wardrobePreviewState, setWardrobePreviewState] = useState<{
     projectId: string;
     preview: WardrobePlanPreview;
@@ -1271,12 +2715,17 @@ export default function Home() {
   const [developmentScriptPath, setDevelopmentScriptPath] = useState("");
   const [developmentAssetPreview, setDevelopmentAssetPreview] = useState<DevelopmentAssetPreview | null>(null);
   const [costumeSceneContexts, setCostumeSceneContexts] = useState<Record<string, string>>({});
+  const [wardrobePickerSlotId, setWardrobePickerSlotId] = useState<string | null>(null);
   const [showProject, setShowProject] = useState(false);
   const [showTask, setShowTask] = useState(false);
   const [showStoryboardImport, setShowStoryboardImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"models" | "accounts">("models");
+  const taskCenterLinkApplied = useRef(false);
+  const taskCenterTarget = useRef<string | null>(null);
   const [projectMenuId, setProjectMenuId] = useState<string | null>(null);
   const [storyboardEpisode, setStoryboardEpisode] = useState(1);
+  const [storyboardScopeId, setStoryboardScopeId] = useState<string | null>(null);
   const [clockMs, setClockMs] = useState<number | null>(null);
   const [jimengAccountId, setJimengAccountId] = useState<JimengAccountId>(
     () =>
@@ -1302,21 +2751,55 @@ export default function Home() {
   const [storyboardFiles, setStoryboardFiles] = useState<
     Array<{ file: File; episodeNumber: number }>
   >([]);
-  const [projectDraft, setProjectDraft] = useState<{ name: string; rootPath: string; visualStyle: ProjectVisualStyle; visualStyleNotes: string }>({ name: "", rootPath: "", visualStyle: "modern", visualStyleNotes: "" });
+  const [storyboardImportStatus, setStoryboardImportStatus] = useState<{
+    tone: "working" | "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [projectDraft, setProjectDraft] = useState<{ name: string; rootPath: string; visualStyle: ProjectVisualStyle; visualStyleNotes: string }>({ name: "", rootPath: "", visualStyle: "custom", visualStyleNotes: "" });
   const importRef = useRef<HTMLInputElement>(null);
-  const videoOutputRootRef = useRef<HTMLInputElement>(null);
-  const storyboardPromptRootRef = useRef<HTMLInputElement>(null);
-  const roughCutDraftRootRef = useRef<HTMLInputElement>(null);
-  const jimengCanvasRef = useRef<HTMLInputElement>(null);
-  const jimengCanvasRef2 = useRef<HTMLInputElement>(null);
-  const xiaoyunqueCanvasRef = useRef<HTMLInputElement>(null);
-  const xiaoyunqueCanvasRef2 = useRef<HTMLInputElement>(null);
 
-  const refresh = useCallback(async () => {
+  const loadDashboard = useCallback(async () => {
     try {
       const next = await api<DashboardData>("/api/dashboard");
-      setData(next);
+      // During local hot reload the web process can update before the Core
+      // service restarts.  Keep the dashboard renderable when an older Core
+      // response does not yet contain newly-added collections.
+      const normalized: DashboardData = {
+        ...next,
+        ensembleBlockingUnits: Array.isArray(next.ensembleBlockingUnits)
+          ? next.ensembleBlockingUnits
+          : [],
+        storyboardScopes: Array.isArray(next.storyboardScopes)
+          ? next.storyboardScopes
+          : [],
+      };
+      setData(normalized);
       setSelectedProjectId((current) => current ?? next.projects[0]?.id ?? null);
+      if (!taskCenterLinkApplied.current) {
+        taskCenterLinkApplied.current = true;
+        const query = new URLSearchParams(window.location.search);
+        const projectId = query.get("projectId");
+        const entityType = query.get("entityType");
+        if (query.get("surface") === "builder") {
+          if (next.projects.some(project => project.id === projectId)) setSelectedProjectId(projectId);
+          setActiveSurface("builder");
+        } else if (next.projects.some((project) => project.id === projectId)
+          && ["project", "asset_variant", "episode", "storyboard_shot", "generation_task", "platform"].includes(entityType ?? "")) {
+          setSelectedProjectId(projectId);
+          setActiveSurface("production");
+          if (entityType === "platform") setShowSettings(true);
+          const entityId = query.get("entityId");
+          const episode = next.episodes.find((item) => item.projectId === projectId && item.id === entityId);
+          const shot = entityType === "storyboard_shot" ? next.storyboardShots.find((item) => item.projectId === projectId && item.id === entityId) : null;
+          const task = entityType === "generation_task" ? next.tasks.find((item) => item.projectId === projectId && item.id === entityId) : null;
+          const episodeNumber = episode?.number ?? shot?.episodeNumber ?? task?.episodeNumber;
+          if (episodeNumber) setStoryboardEpisode(episodeNumber);
+          if (shot?.scopeId || task?.scopeId) setStoryboardScopeId(shot?.scopeId ?? task?.scopeId ?? null);
+          taskCenterTarget.current = entityType === "asset_variant" ? `project-asset-${entityId}`
+            : entityType === "generation_task" ? "failure-task-list"
+              : episode || shot ? "storyboard-workbench" : "project-asset-library";
+        }
+      }
     } catch (error) {
       setToast({
         tone: "error",
@@ -1324,15 +2807,22 @@ export default function Home() {
       });
     }
   }, []);
+  // coalesceAsync stores this callback; it never invokes it during render.
+  // eslint-disable-next-line react-hooks/refs
+  const refresh = useMemo(() => coalesceAsync(loadDashboard), [loadDashboard]);
 
-  const openCreatedProject = useCallback((project: Project) => {
-    setData((current) => current ? {
-      ...current,
-      projects: [...current.projects.filter((item) => item.id !== project.id), project],
-    } : current);
-    setSelectedProjectId(project.id);
-    setActiveSurface("inspiration");
-  }, []);
+  useEffect(() => {
+    if (!taskCenterTarget.current || activeSurface !== "production") return;
+    const element = document.getElementById(taskCenterTarget.current) ?? document.getElementById("storyboard-workbench");
+    if (!element) return;
+    let parent = element.parentElement;
+    while (parent) {
+      if (parent instanceof HTMLDetailsElement) parent.open = true;
+      parent = parent.parentElement;
+    }
+    element.scrollIntoView({ block: "center" });
+    taskCenterTarget.current = null;
+  }, [activeSurface, data, selectedProjectId]);
 
   useEffect(() => {
     window.localStorage.setItem(
@@ -1376,19 +2866,30 @@ export default function Home() {
   }, [projectMenuId]);
 
   useEffect(() => {
-    const episodes = data?.storyboardShots
-      .filter((shot) => shot.projectId === selectedProjectId)
-      .map((shot) => shot.episodeNumber)
-      .sort((a, b) => a - b) ?? [];
-    const syncEpisode = window.setTimeout(
-      () =>
-        setStoryboardEpisode((current) =>
-          episodes.includes(current) ? current : episodes[0] ?? 1,
-        ),
-      0,
-    );
+    const shots = data?.storyboardShots.filter(
+      (shot) => shot.projectId === selectedProjectId,
+    ) ?? [];
+    const availableScopeIds = new Set(shots.map((shot) => shot.scopeId));
+    const scopes = (data?.storyboardScopes ?? [])
+      .filter((scope) =>
+        scope.projectId === selectedProjectId &&
+        scope.status !== "archived" &&
+        availableScopeIds.has(scope.id)
+      )
+      .sort((left, right) =>
+        left.episodeNumber - right.episodeNumber ||
+        (right.kind === "formal" ? 1 : right.version + 1) -
+          (left.kind === "formal" ? 1 : left.version + 1)
+      );
+    const syncEpisode = window.setTimeout(() => {
+      setStoryboardScopeId((current) => {
+        const selected = scopes.find((scope) => scope.id === current) ?? scopes[0] ?? null;
+        if (selected) setStoryboardEpisode(selected.episodeNumber);
+        return selected?.id ?? null;
+      });
+    }, 0);
     return () => window.clearTimeout(syncEpisode);
-  }, [selectedProjectId, data?.storyboardShots]);
+  }, [selectedProjectId, data?.storyboardShots, data?.storyboardScopes]);
 
   const selectedProject = data?.projects.find((project) => project.id === selectedProjectId) ?? null;
   const selectedProjectUsesOverseasWorkflow = Boolean(
@@ -1405,7 +2906,9 @@ export default function Home() {
     return () => window.clearTimeout(syncProject);
   }, [selectedProjectRootPath, selectedProjectUsesOverseasWorkflow]);
   const resolvedXiaoyunqueAccountId: XiaoyunqueAccountId =
-    xiaoyunqueAccountId === "auto"
+    data?.settings.xiaoyunqueBackend === "cli"
+      ? "account1"
+      : xiaoyunqueAccountId === "auto"
       ? preferredXiaoyunqueAccount(data?.settings)
       : xiaoyunqueAccountId;
   const jimengAccount2EnabledAt = data?.settings.jimengAccount2EnabledAt;
@@ -1433,10 +2936,53 @@ export default function Home() {
     const fallback = window.setTimeout(() => setJimengAccountId("account1"), 0);
     return () => window.clearTimeout(fallback);
   }, [jimengAccount2Enabled, jimengAccountId]);
-  const projectTasks = useMemo(
+  const allProjectTasks = useMemo(
     () => data?.tasks.filter((task) => task.projectId === selectedProjectId) ?? [],
     [data, selectedProjectId],
   );
+  const projectTasks = useMemo(
+    () => allProjectTasks.filter((task) => task.scopeKind !== "remake"),
+    [allProjectTasks],
+  );
+  const projectStoryboardScopes = useMemo(
+    () => (data?.storyboardScopes ?? []).filter((scope) => scope.projectId === selectedProjectId),
+    [data, selectedProjectId],
+  );
+  const currentProjectDeliveryTasks = useMemo(() => {
+    const latestScopeByEpisode = new Map<number, StoryboardScope>();
+    for (const scope of projectStoryboardScopes) {
+      if (scope.status === "archived") continue;
+      const current = latestScopeByEpisode.get(scope.episodeNumber);
+      const displayVersion = scope.kind === "formal" ? 1 : scope.version + 1;
+      const currentDisplayVersion = current
+        ? current.kind === "formal" ? 1 : current.version + 1
+        : 0;
+      if (!current || displayVersion > currentDisplayVersion) {
+        latestScopeByEpisode.set(scope.episodeNumber, scope);
+      }
+    }
+    const currentScopeIds = new Set(
+      [...latestScopeByEpisode.values()].map((scope) => scope.id),
+    );
+    const latestTaskByRoute = new Map<string, GenerationTask>();
+    for (const task of allProjectTasks) {
+      if (task.scopeId && !currentScopeIds.has(task.scopeId)) continue;
+      const platform = task.assignedPlatform ?? task.platform;
+      const accountId = platform === "jimeng"
+        ? task.jimengAccountId
+        : platform === "xiaoyunque"
+          ? task.xiaoyunqueAccountId
+          : "auto";
+      const key = `${task.scopeId ?? "formal"}:${task.episodeNumber}:${task.shotNumber}:${platform}:${accountId}`;
+      const current = latestTaskByRoute.get(key);
+      if (!current || task.version > current.version || (
+        task.version === current.version && task.updatedAt > current.updatedAt
+      )) {
+        latestTaskByRoute.set(key, task);
+      }
+    }
+    return [...latestTaskByRoute.values()];
+  }, [allProjectTasks, projectStoryboardScopes]);
   const projectPlatformAssets = useMemo(
     () =>
       data?.platformAssets.filter(
@@ -1451,10 +2997,18 @@ export default function Home() {
     [data, selectedProjectId],
   );
   const projectStoryboardShots = useMemo(
-    () => data?.storyboardShots.filter((shot) => shot.projectId === selectedProjectId) ?? [],
+    () => data?.storyboardShots.filter((shot) => shot.projectId === selectedProjectId && shot.scopeKind !== "remake") ?? [],
     [data, selectedProjectId],
   );
   const projectStoryboardSlots = useMemo(
+    () => data?.storyboardAssetSlots.filter((slot) => slot.projectId === selectedProjectId && slot.scopeKind !== "remake") ?? [],
+    [data, selectedProjectId],
+  );
+  const allProjectStoryboardShots = useMemo(
+    () => data?.storyboardShots.filter((shot) => shot.projectId === selectedProjectId) ?? [],
+    [data, selectedProjectId],
+  );
+  const allProjectStoryboardSlots = useMemo(
     () => data?.storyboardAssetSlots.filter((slot) => slot.projectId === selectedProjectId) ?? [],
     [data, selectedProjectId],
   );
@@ -1483,11 +3037,15 @@ export default function Home() {
     (plan) => plan.projectId === selectedProjectId,
   ) ?? null;
   const projectAssetDefinitions = useMemo(
-    () => data?.projectAssetDefinitions.filter((item) => item.projectId === selectedProjectId) ?? [],
+    () => data?.projectAssetDefinitions.filter(
+      (item) => item.projectId === selectedProjectId && item.status !== "archived",
+    ) ?? [],
     [data, selectedProjectId],
   );
   const projectAssetVariants = useMemo(
-    () => data?.projectAssetVariants.filter((item) => item.projectId === selectedProjectId) ?? [],
+    () => data?.projectAssetVariants.filter(
+      (item) => item.projectId === selectedProjectId && item.status !== "archived",
+    ) ?? [],
     [data, selectedProjectId],
   );
   const projectAssetOccurrences = useMemo(
@@ -1525,42 +3083,35 @@ export default function Home() {
     ) ?? null;
   const projectRoughCutSettings =
     data?.roughCutSettings.find((settings) => settings.projectId === selectedProjectId) ?? null;
-  const projectRoughCuts = useMemo(
-    () =>
-      (data?.roughCuts.filter((batch) => batch.projectId === selectedProjectId) ?? [])
-        .sort((left, right) => left.batchStart - right.batchStart),
-    [data, selectedProjectId],
-  );
-  const projectSubtitleEraseSettings = data?.subtitleEraseSettings
-    .find((settings) => settings.projectId === selectedProjectId) ?? null;
-  const projectSubtitleEraseJobs = useMemo(
-    () => (data?.subtitleEraseJobs.filter((job) => job.projectId === selectedProjectId) ?? [])
-      .sort((left, right) => left.episodeNumber - right.episodeNumber || left.shotNumber - right.shotNumber),
-    [data, selectedProjectId],
-  );
-  const projectCaptionSettings = data?.captionSettings
-    .find((settings) => settings.projectId === selectedProjectId) ?? null;
-  const projectCaptionJobs = useMemo(
-    () => (data?.captionJobs.filter((job) => job.projectId === selectedProjectId) ?? [])
-      .sort((left, right) => right.episodeNumber - left.episodeNumber || right.createdAt.localeCompare(left.createdAt)),
-    [data, selectedProjectId],
-  );
-  const storyboardEpisodeNumbers = useMemo(
-    () =>
-      [...new Set([
-        ...projectStoryboardShots.map((shot) => shot.episodeNumber),
-        ...projectAssetOccurrences.map((item) => item.episodeNumber),
-      ])].sort(
-        (a, b) => a - b,
-      ),
-    [projectStoryboardShots, projectAssetOccurrences],
-  );
+  const storyboardVersionOptions = useMemo(() => {
+    const scopeIdsWithShots = new Set(allProjectStoryboardShots.map((shot) => shot.scopeId));
+    return projectStoryboardScopes
+      .filter((scope) => scope.status !== "archived" && scopeIdsWithShots.has(scope.id))
+      .sort((left, right) =>
+        left.episodeNumber - right.episodeNumber ||
+        (right.kind === "formal" ? 1 : right.version + 1) -
+          (left.kind === "formal" ? 1 : left.version + 1)
+      );
+  }, [allProjectStoryboardShots, projectStoryboardScopes]);
+  const selectedStoryboardScope = storyboardVersionOptions.find(
+    (scope) => scope.id === storyboardScopeId,
+  ) ?? null;
+  const storyboardVersionLabel = (scope: StoryboardScope) =>
+    scope.preview.importMode === "new-branch"
+      ? `${formatEpisode(scope.episodeNumber)} · 补镜版 v${scope.kind === "formal" ? 1 : scope.version + 1}`
+      : `${formatEpisode(scope.episodeNumber)} v${scope.kind === "formal" ? 1 : scope.version + 1}`;
   const visibleStoryboardShots = useMemo(
-    () => projectStoryboardShots.filter(
-      (shot) => shot.episodeNumber === storyboardEpisode,
+    () => allProjectStoryboardShots.filter((shot) =>
+      storyboardScopeId
+        ? shot.scopeId === storyboardScopeId
+        : shot.episodeNumber === storyboardEpisode && shot.scopeKind !== "remake"
     ),
-    [projectStoryboardShots, storyboardEpisode],
+    [allProjectStoryboardShots, storyboardEpisode, storyboardScopeId],
   );
+  const visibleEnsembleBlockingUnits = useMemo(() => {
+    const shotIds = new Set(visibleStoryboardShots.map((shot) => shot.id));
+    return (data?.ensembleBlockingUnits ?? []).filter((unit) => shotIds.has(unit.shotId));
+  }, [data?.ensembleBlockingUnits, visibleStoryboardShots]);
   const visibleStoryboardLineage = visibleStoryboardShots[0] ?? null;
   const storyboardLineageBlocked = visibleStoryboardShots.some(
     (shot) => shot.lineageStatus === "stale",
@@ -1575,17 +3126,17 @@ export default function Home() {
   const episodeUsesCharacterStaging =
     visibleStoryboardShots.length > 0 &&
     visibleStoryboardShots.every((shot) => shot.breakdownMode === "30s");
-  const episodeVisualReferenceLabel = episodeUsesCharacterStaging
-    ? "手选视觉参考"
-    : "八宫格";
+  const episodeVisualReferenceLabel = "视觉参考图";
   const generatedStoryboardShots = visibleStoryboardShots.filter(
-    (shot) => shot.status === "generated" && Boolean(shot.outputPath),
+    (shot) =>
+      shot.status === "generated" &&
+      Boolean(shot.outputPath),
   );
   const latestVideoTaskByShot = useMemo(() => {
     const latest = new Map<string, GenerationTask>();
-    for (const task of projectTasks) {
+    for (const task of allProjectTasks) {
       latest.set(
-        `${task.episodeNumber}:${task.shotNumber}:${task.platform}:${
+        `${task.scopeId}:${task.episodeNumber}:${task.shotNumber}:${task.platform}:${
           task.platform === "jimeng"
             ? task.jimengAccountId
             : task.xiaoyunqueAccountId
@@ -1594,10 +3145,109 @@ export default function Home() {
       );
     }
     return latest;
-  }, [projectTasks]);
-  const visibleStoryboardSlots = projectStoryboardSlots.filter(
-    (slot) => slot.episodeNumber === storyboardEpisode && slot.state !== "ignored",
+  }, [allProjectTasks]);
+  const visibleStoryboardShotSlotIds = useMemo(
+    () => new Set(visibleStoryboardShots.flatMap((shot) => shot.assetSlotIds)),
+    [visibleStoryboardShots],
   );
+  const visibleStoryboardSlots = allProjectStoryboardSlots.filter(
+    (slot) =>
+      (storyboardScopeId
+        ? slot.scopeId === storyboardScopeId
+        : slot.episodeNumber === storyboardEpisode && slot.scopeKind !== "remake") &&
+      slot.state !== "ignored" &&
+      (
+        slot.kind !== "character" ||
+        visibleStoryboardShotSlotIds.has(slot.id) ||
+        Boolean(slot.projectAssetVariantId) ||
+        Boolean(slot.costumeBoardId)
+      ),
+  );
+  const projectAssetDefinitionForStoryboardSlot = (slot: StoryboardAssetSlot) => {
+    if (slot.kind !== "character") return null;
+    const currentVariantId = slot.boundProjectAssetVariantId ?? slot.projectAssetVariantId;
+    const currentVariant = currentVariantId
+      ? projectAssetVariants.find((variant) => variant.id === currentVariantId)
+      : null;
+    if (currentVariant) {
+      return projectAssetDefinitions.find((definition) => definition.id === currentVariant.assetId) ?? null;
+    }
+    const normalizedName = slot.entityName.normalize("NFKC").trim();
+    const matches = projectAssetDefinitions.filter((definition) =>
+      definition.kind === "character_individual" &&
+      [definition.canonicalName, ...definition.aliases]
+        .some((name) => name.normalize("NFKC").trim() === normalizedName),
+    );
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const wardrobePickerSlot = wardrobePickerSlotId
+    ? allProjectStoryboardSlots.find((slot) => slot.id === wardrobePickerSlotId) ?? null
+    : null;
+  const wardrobePickerCurrentVariantId = wardrobePickerSlot
+    ? wardrobePickerSlot.boundProjectAssetVariantId ?? wardrobePickerSlot.projectAssetVariantId
+    : null;
+  const wardrobePickerDefinition = wardrobePickerSlot
+    ? projectAssetDefinitionForStoryboardSlot(wardrobePickerSlot)
+    : null;
+  const wardrobePickerVariants = wardrobePickerDefinition
+    ? projectAssetVariants
+        .filter((variant) =>
+          variant.assetId === wardrobePickerDefinition.id &&
+          variant.variantType === "look" &&
+          variant.status === "ready" &&
+          Boolean(variant.imagePath),
+        )
+        .sort((left, right) => left.label.localeCompare(right.label, "zh-CN"))
+    : [];
+  const episodeSceneGroups = useMemo(() => {
+    const groups = new Map<string, {
+      key: string;
+      name: string;
+      shotIds: string[];
+      shotNumbers: number[];
+      characterNames: string[];
+      representativeShot: StoryboardShot;
+    }>();
+    const slotsById = new Map(allProjectStoryboardSlots.map((slot) => [slot.id, slot]));
+    for (const shot of [...visibleStoryboardShots].sort((left, right) => left.shotNumber - right.shotNumber)) {
+      const shotSlots = shot.assetSlotIds
+        .map((id) => slotsById.get(id))
+        .filter((slot): slot is StoryboardAssetSlot => Boolean(slot));
+      const sceneNames = [...new Set(
+        shotSlots.filter((slot) => slot.kind === "scene").map((slot) => slot.entityName),
+      )];
+      const fallbackScene = shot.title
+        .replace(/^.*?shot\s*0*\d+\s*/i, "")
+        .replace(/\s+(?:凌晨|清晨|晨|上午|中午|正午|下午|傍晚|黄昏|夜|日)\s*\/.*$/u, "")
+        .trim() || "当前场景";
+      for (const name of sceneNames.length ? sceneNames : [fallbackScene]) {
+        const key = name
+          .normalize("NFKC")
+          .replace(/·(?:反面|背面|后视).*$/u, "")
+          .replace(/[\s_\-/·]+/g, "")
+          .toLocaleLowerCase();
+        const current = groups.get(key);
+        const characterNames = shotSlots
+          .filter((slot) => slot.kind === "character" || slot.kind === "animal")
+          .map((slot) => slot.entityName);
+        if (current) {
+          current.shotIds = [...new Set([...current.shotIds, shot.id])];
+          current.shotNumbers = [...new Set([...current.shotNumbers, shot.shotNumber])];
+          current.characterNames = [...new Set([...current.characterNames, ...characterNames])];
+        } else {
+          groups.set(key, {
+            key,
+            name,
+            shotIds: [shot.id],
+            shotNumbers: [shot.shotNumber],
+            characterNames: [...new Set(characterNames)],
+            representativeShot: shot,
+          });
+        }
+      }
+    }
+    return [...groups.values()];
+  }, [allProjectStoryboardSlots, visibleStoryboardShots]);
   const isReverseSceneSlot = (slot: StoryboardAssetSlot) =>
     slot.kind === "scene" &&
     /(?:·|[\s_\-/])?(?:反面|背面|后视)$/i.test(slot.entityName);
@@ -1641,9 +3291,6 @@ export default function Home() {
   const generatingGrsaiAssetSlots = generatingStoryboardSlots.filter(
     (slot) => slot.generationProvider === "grsai",
   );
-  const generatingCyberAssetSlots = generatingStoryboardSlots.filter(
-    (slot) => slot.generationProvider === "cyber",
-  );
   const regeneratableSceneSlots = visibleStoryboardSlots.filter(
     (slot) => slot.kind === "scene" && slot.state !== "generating",
   );
@@ -1664,7 +3311,8 @@ export default function Home() {
     const activeShot = visibleStoryboardShots.find((shot) =>
       ["generating", "validating"].includes(shot.status),
     );
-    const finished = generated + failed + skipped;
+    const completed = generated + skipped;
+    const finished = completed + failed;
     return {
       total,
       generated,
@@ -1672,23 +3320,16 @@ export default function Home() {
       skipped,
       queued,
       activeShot,
+      completed,
       finished,
-      percent: total ? Math.round((finished / total) * 100) : 0,
+      percent: total ? Math.round((completed / total) * 100) : 0,
       isRunning: Boolean(activeShot),
     };
   }, [visibleStoryboardShots]);
   const failureEpisodeAlerts = useMemo(() => {
-    const latestFailureByShot = new Map<string, GenerationTask>();
-    for (const task of projectTasks) {
-      if (task.status !== "failed" || task.retryCount < 3) continue;
-      const key = `${task.episodeNumber}:${task.shotNumber}`;
-      const current = latestFailureByShot.get(key);
-      if (!current || task.version > current.version) {
-        latestFailureByShot.set(key, task);
-      }
-    }
     const grouped = new Map<number, GenerationTask[]>();
-    for (const task of latestFailureByShot.values()) {
+    for (const task of currentProjectDeliveryTasks) {
+      if (task.status !== "failed" || task.retryCount < 3) continue;
       const tasks = grouped.get(task.episodeNumber) ?? [];
       tasks.push(task);
       grouped.set(task.episodeNumber, tasks);
@@ -1699,112 +3340,37 @@ export default function Home() {
         episodeNumber,
         tasks: tasks.sort((left, right) => left.shotNumber - right.shotNumber),
       }));
-  }, [projectTasks]);
+  }, [currentProjectDeliveryTasks]);
   const activeBatch =
     data?.batches.find(
-      (batch) => batch.projectId === selectedProjectId && ["running", "paused"].includes(batch.status),
+      (batch) => batch.projectId === selectedProjectId && !batch.name.includes("返工-") && ["running", "paused"].includes(batch.status),
     ) ?? null;
-  const completed = projectTasks.filter((task) =>
+  const completed = currentProjectDeliveryTasks.filter((task) =>
     ["awaiting_review", "approved"].includes(task.status),
   ).length;
-  const active = projectTasks.filter((task) =>
+  const active = currentProjectDeliveryTasks.filter((task) =>
     ["submitting", "generating", "downloading"].includes(task.status),
   ).length;
-  const attention = projectTasks.filter((task) =>
-    ["failed", "blocked", "needs_reconcile"].includes(task.status),
-  ).length;
+  const pausedFailureCount = failureEpisodeAlerts.reduce(
+    (total, episode) => total + episode.tasks.length,
+    0,
+  );
 
-  const runAction = async (key: string, action: () => Promise<unknown>, success: string) => {
+  const runAction = async (
+    key: string,
+    action: () => Promise<unknown>,
+    success: string | ((result: unknown) => string),
+  ) => {
     setBusy(key);
     try {
-      await action();
+      const result = await action();
       await refresh();
-      setToast({ tone: "ok", text: success });
+      setToast({ tone: "ok", text: typeof success === "function" ? success(result) : success });
     } catch (error) {
       setToast({ tone: "error", text: error instanceof Error ? error.message : "操作失败" });
     } finally {
       setBusy(null);
     }
-  };
-
-  const updateRoughCutSettings = (values: {
-    enabled?: boolean;
-    draftRoot?: string;
-    analysisModel?: string;
-  }, success: string) => {
-    if (!selectedProject) return;
-    void runAction(
-      "rough-cut-settings",
-      () => api(`/api/projects/${selectedProject.id}/rough-cut-settings`, {
-        method: "PATCH",
-        body: JSON.stringify(values),
-      }),
-      success,
-    );
-  };
-
-  const rebuildRoughCut = (batchId: string, preview = false) =>
-    runAction(
-      `rough-cut-${batchId}`,
-      () => api(`/api/rough-cuts/${batchId}/rebuild`, {
-        method: "POST",
-        body: JSON.stringify({ preview }),
-      }),
-      preview ? "测试草稿已生成，请在剪映中打开验证" : "粗剪草稿已重建",
-    );
-
-  const updateSubtitleEraseSettings = (values: {
-    enabled?: boolean; autoSubmitConfirmed?: boolean; confirmPointSpend?: boolean; detectionModel?: string;
-  }, success: string) => {
-    if (!selectedProject) return;
-    void runAction("subtitle-erase-settings", () => api(
-      `/api/projects/${selectedProject.id}/subtitle-erase-settings`, {
-        method: "PATCH", body: JSON.stringify(values),
-      }), success);
-  };
-
-  const resolveSubtitleJob = (jobId: string, hasSubtitles: boolean) => void runAction(
-    `subtitle-erase-${jobId}`,
-    () => api(`/api/subtitle-erase/${jobId}/resolve`, {
-      method: "POST", body: JSON.stringify({ hasSubtitles }),
-    }),
-    hasSubtitles ? "已标记有字幕，将按设置进入擦除" : "已标记无字幕，可使用原片粗剪",
-  );
-
-  const updateCaptionSettings = (values: { enabled?: boolean; scriptRoot?: string }, success: string) => {
-    if (!selectedProject) return;
-    void runAction("caption-settings", () => api(
-      `/api/projects/${selectedProject.id}/caption-settings`, {
-        method: "PATCH", body: JSON.stringify(values),
-      }), success);
-  };
-
-  const queueCaptionJob = (batchId: string, episodeNumber: number) => {
-    if (!selectedProject) return;
-    void runAction(`caption-${batchId}-${episodeNumber}`, async () => {
-      const result = await api<{ codexDeepLink: string }>(
-        `/api/projects/${selectedProject.id}/caption-jobs`, {
-          method: "POST", body: JSON.stringify({ roughCutBatchId: batchId, episodeNumber }),
-        });
-      if (result.codexDeepLink) window.location.href = result.codexDeepLink;
-      return result;
-    }, `已生成第${episodeNumber}集字幕工单并打开 Codex`);
-  };
-
-  const resolveRoughCutEdit = (
-    batchId: string,
-    action: "lock" | "preserve_and_regenerate" | "discard_and_regenerate",
-  ) => {
-    if (action === "discard_and_regenerate" &&
-      !window.confirm("确定放弃这份草稿的人工改动？原稿会被移到片场引擎备份目录。")) return;
-    void runAction(
-      `rough-cut-conflict-${batchId}`,
-      () => api(`/api/rough-cuts/${batchId}/resolve-edit`, {
-        method: "POST",
-        body: JSON.stringify({ action, confirmDiscard: action === "discard_and_regenerate" }),
-      }),
-      action === "lock" ? "已锁定人工草稿" : "冲突已处理，自动草稿已重建",
-    );
   };
 
   const chooseRoot = async () => {
@@ -1823,25 +3389,25 @@ export default function Home() {
         });
         setSelectedProjectId(project.id);
         setShowProject(false);
-        setProjectDraft({ name: "", rootPath: "", visualStyle: "modern", visualStyleNotes: "" });
+        setProjectDraft({ name: "", rootPath: "", visualStyle: "custom", visualStyleNotes: "" });
       },
       "项目已创建",
     );
   };
 
-  const removeProject = async (project: Project) => {
+  const archiveProject = async (project: Project) => {
     setProjectMenuId(null);
-    const confirmed = window.confirm(`确定从片场引擎中删除项目“${project.name}”？\n\n项目文件会保留在本机：\n${project.rootPath}`);
+    const confirmed = window.confirm(`确定归档项目“${project.name}”？\n\n项目将停止执行并从活动列表移除，项目文件会保留在本机：\n${project.rootPath}`);
     if (!confirmed) return;
     await runAction(
-      `delete-project-${project.id}`,
+      `archive-project-${project.id}`,
       async () => {
         await api(`/api/projects/${project.id}`, { method: "DELETE" });
         if (selectedProjectId === project.id) {
-          setSelectedProjectId(data.projects.find((item) => item.id !== project.id)?.id ?? null);
+          setSelectedProjectId(data?.projects.find((item) => item.id !== project.id)?.id ?? null);
         }
       },
-      `已删除项目“${project.name}”，本机文件已保留`,
+      `已归档项目“${project.name}”，本机文件已保留`,
     );
   };
 
@@ -1902,23 +3468,76 @@ export default function Home() {
   const importStoryboard = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!selectedProjectId || !storyboardFiles.length) return;
-    await runAction(
-      "storyboard-import",
-      async () => {
-        for (const item of storyboardFiles) {
-          const body = new FormData();
-          body.append("file", item.file);
-          await api(
-            `/api/storyboards/import?projectId=${selectedProjectId}&episodeNumber=${item.episodeNumber}`,
-            { method: "POST", body },
-          );
-        }
-        setStoryboardEpisode(storyboardFiles[0].episodeNumber);
+    const pendingFiles = storyboardFiles;
+    setBusy("storyboard-import");
+    setStoryboardImportStatus({
+      tone: "working",
+      text: `正在上传、校验并提取 ${pendingFiles.length} 个文件的资产…`,
+    });
+    try {
+      const body = new FormData();
+      body.append(
+        "episodeNumbers",
+        JSON.stringify(pendingFiles.map((item) => item.episodeNumber)),
+      );
+      for (const item of pendingFiles) body.append("files", item.file, item.file.name);
+      const result = await api<{
+        total: number;
+        importedCount: number;
+        failedCount: number;
+        results: Array<{
+          index: number;
+          filename: string;
+          episodeNumber: number;
+          ok: boolean;
+          scopeId?: string;
+          replacedCurrent?: boolean;
+          displayVersion?: number;
+          shotCount?: number;
+          error?: string;
+        }>;
+      }>(`/api/storyboards/import-batch?projectId=${selectedProjectId}`, {
+        method: "POST",
+        body,
+      });
+      await refresh();
+      const firstImported = result.results.find((item) => item.ok);
+      if (firstImported) {
+        setStoryboardEpisode(firstImported.episodeNumber);
+        if (firstImported.scopeId) setStoryboardScopeId(firstImported.scopeId);
+      }
+      if (!result.failedCount) {
+        const shotCount = result.results.reduce((sum, item) => sum + (item.shotCount ?? 0), 0);
+        const episodes = result.results
+          .filter((item) => item.ok)
+          .map((item) => formatEpisode(item.episodeNumber))
+          .join("、");
+        const message = `已替换 ${episodes} 当前拆镜，共拆分 ${shotCount} 个 shot 并重新同步资料库`;
         setStoryboardFiles([]);
+        setStoryboardImportStatus({ tone: "ok", text: message });
+        setToast({ tone: "ok", text: message });
         setShowStoryboardImport(false);
-      },
-      `已导入 ${storyboardFiles.length} 个分镜提示词文件，并按 shot 拆分任务`,
-    );
+      } else {
+        const failedIndexes = new Set(
+          result.results.filter((item) => !item.ok).map((item) => item.index),
+        );
+        setStoryboardFiles(pendingFiles.filter((_, index) => failedIndexes.has(index)));
+        const errors = result.results
+          .filter((item) => !item.ok)
+          .map((item) => `EP${item.episodeNumber}：${item.error ?? "导入失败"}`);
+        const message = result.importedCount
+          ? `已成功 ${result.importedCount} 个，失败 ${result.failedCount} 个。${errors.join("；")}`
+          : errors.join("；");
+        setStoryboardImportStatus({ tone: "error", text: message });
+        setToast({ tone: "error", text: message });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "分镜文件导入失败";
+      setStoryboardImportStatus({ tone: "error", text: message });
+      setToast({ tone: "error", text: message });
+    } finally {
+      setBusy(null);
+    }
   };
 
   const uploadStoryboardAsset = async (
@@ -1935,6 +3554,23 @@ export default function Home() {
           body,
         }),
       `${storyboardKindName[slot.kind]}“${slot.entityName}”参考图已保存`,
+    );
+  };
+
+  const selectStoryboardWardrobeVariant = async (variant: ProjectAssetVariant) => {
+    if (!wardrobePickerSlot) return;
+    const slot = wardrobePickerSlot;
+    await runAction(
+      `wardrobe-variant-${slot.id}-${variant.id}`,
+      async () => {
+        const result = await api<StoryboardAssetSlot>(
+          `/api/storyboard-assets/${slot.id}/wardrobe-variant`,
+          { method: "PATCH", body: JSON.stringify({ variantId: variant.id }) },
+        );
+        setWardrobePickerSlotId(null);
+        return result;
+      },
+      `本集“${slot.entityName}”已更换为“${variant.label}”服装卡`,
     );
   };
 
@@ -1972,11 +3608,33 @@ export default function Home() {
     const single = variantIds?.length === 1;
     await runAction(
       single ? `development-asset-generate-${variantIds[0]}` : "development-assets-generate",
-      () => api(`/api/projects/${selectedProjectId}/development-assets/generate`, {
-        method: "POST",
-        body: JSON.stringify({ provider: "auto", variantIds }),
-      }),
-      single ? "该资产已单独进入生成队列" : "可生成的项目资产已进入队列；缺少主角身份参考的变体不会误生成",
+      async () => {
+        const result = await api<{
+          count: number;
+          promptRefresh: { refreshedCount: number; unchangedCount: number };
+          blocked: Array<{ variantId: string; variantCode: string; reason: string }>;
+          explicitRetry?: boolean;
+        }>(`/api/projects/${selectedProjectId}/development-assets/generate`, {
+          method: "POST",
+          body: JSON.stringify({ provider: "auto", variantIds, rewritePrompts: true }),
+        });
+        if (result.blocked.length && !result.count) {
+          throw new Error(result.blocked.map((item) => item.reason).join("；"));
+        }
+        return result;
+      },
+      (result) => {
+        const response = result as { count?: number };
+        if (single && (response.count ?? 0) > 1) {
+          return `身份母版尚未完成，已按依赖顺序自动提交 ${response.count} 张人物资产`;
+        }
+        if ((response.count ?? 0) === 0) {
+          return "没有新的资产进入队列；正在生成的资产会继续完成，请勿重复提交";
+        }
+        return single
+          ? "已按当前横向资产板合同重写提示词，并提交该资产重新生成"
+          : `已按当前横向资产板合同重写提示词并提交 ${response.count} 张；缺少身份参考的变体不会误生成`;
+      },
     );
   };
 
@@ -1991,16 +3649,12 @@ export default function Home() {
   };
 
   const uploadProjectAssetVariantImage = async (variant: ProjectAssetVariant, file: File) => {
-    if (!variant.sourceSlotId) {
-      setToast({ tone: "error", text: "该资产尚未建立生产槽，请重新应用中文开发稿资产计划" });
-      return;
-    }
     const body = new FormData();
     body.append("file", file);
     await runAction(
       `project-asset-upload-${variant.id}`,
-      () => api(`/api/storyboard-assets/${variant.sourceSlotId}/image`, { method: "POST", body }),
-      "该资产成品图已单独上传并回填到资产库",
+      () => api(`/api/project-asset-variants/${variant.id}/image?selectCurrent=true`, { method: "POST", body }),
+      "该资产成品图已上传、设为当前版本并回填到资产库",
     );
   };
 
@@ -2087,6 +3741,37 @@ export default function Home() {
     );
   };
 
+  const revealProjectAssetVariant = async (
+    variant: ProjectAssetVariant,
+    characterName: string,
+  ) => {
+    if (!variant.sourceSlotId) {
+      setToast({ tone: "error", text: "该项目资产还没有可打开的本地图片路径" });
+      return;
+    }
+    await runAction(
+      `reveal-project-asset-${variant.id}`,
+      () =>
+        api(`/api/storyboard-assets/${variant.sourceSlotId}/reveal`, {
+          method: "POST",
+        }),
+      `已在 Finder 中显示“${characterName} · ${variant.label}”`,
+    );
+  };
+
+  const revealWardrobeFolder = async (characterName: string) => {
+    if (!selectedProjectId) return;
+    const definition = projectAssetDefinitions.find((item) => item.canonicalName === characterName);
+    await runAction(
+      `reveal-wardrobe-folder-${definition?.id ?? characterName}`,
+      () => api(`/api/projects/${selectedProjectId}/wardrobe-assets/reveal`, {
+        method: "POST",
+        body: JSON.stringify({ characterName }),
+      }),
+      `已打开“${characterName}”的场景服装文件夹`,
+    );
+  };
+
   const revealStoryboardShot = async (
     shot: StoryboardShot,
     frameIndex?: number,
@@ -2139,6 +3824,7 @@ export default function Home() {
         body: JSON.stringify({
           projectId: selectedProjectId,
           episodeNumber: storyboardEpisode,
+          scopeId: storyboardScopeId ?? undefined,
           shotIds,
           referenceKind,
         }),
@@ -2149,7 +3835,6 @@ export default function Home() {
           "prompt_ready",
           "codex_ready",
           "grsai_ready",
-          "cyber_ready",
           "generating",
           "already_complete",
         ].includes(result.status)
@@ -2205,7 +3890,9 @@ export default function Home() {
 
   const regenerateStoryboard = async (shot: StoryboardShot) => {
     if (!selectedProjectId) return;
-    const provider = shot.generationProvider ?? "codex";
+    const provider = shot.referenceKind === "line_art"
+      ? "grsai"
+      : shot.generationProvider ?? "codex";
     const key = `storyboard-regenerate-${shot.id}`;
     setBusy(key);
     try {
@@ -2221,6 +3908,7 @@ export default function Home() {
         body: JSON.stringify({
           projectId: selectedProjectId,
           episodeNumber: shot.episodeNumber,
+          scopeId: shot.scopeId,
           shotIds: [shot.id],
           provider,
         }),
@@ -2249,6 +3937,7 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
           }),
         }),
       "卡住的故事板任务已释放，可以重试、上传或跳过",
@@ -2265,6 +3954,7 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
           }),
         }),
       "失败项已跳过，不再阻塞本集",
@@ -2281,6 +3971,7 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
             shotIds,
             provider: "grsai",
           }),
@@ -2292,15 +3983,15 @@ export default function Home() {
   };
 
   const chooseManualStoryboard = async (
-    referenceKind: Exclude<StoryboardReferenceKind, "eight_panel">,
+    referenceKind: "eight_panel" | "line_art",
     shotIds?: string[],
   ) => {
     if (!selectedProjectId) return;
-    const labels: Record<Exclude<StoryboardReferenceKind, "eight_panel">, string> = {
-      character_staging: "角色站位图",
-      white_model: "白膜故事板",
+    const labels = {
+      eight_panel: "八宫格分镜图",
       line_art: "线稿故事板",
-    };
+    } as const;
+    const provider = "grsai";
     setBusy(`storyboard-choice-${referenceKind}`);
     try {
       const result = await api<{ status: string; message: string; threadUrl?: string }>(
@@ -2310,9 +4001,10 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
             shotIds,
             referenceKind,
-            provider: "codex",
+            provider,
           }),
         },
       );
@@ -2327,24 +4019,55 @@ export default function Home() {
     }
   };
 
-  const generateStoryboardsWithCyber = async (shotIds?: string[]) => {
+  const detectEnsembleBlocking = async () => {
     if (!selectedProjectId) return;
-    await runAction(
-      "storyboard-cyber",
-      () =>
-        api("/api/storyboards/prepare", {
-          method: "POST",
-          body: JSON.stringify({
-            projectId: selectedProjectId,
-            episodeNumber: storyboardEpisode,
-            shotIds,
-            provider: "cyber",
-          }),
-        }),
-      `已启动 Cyber · gpt-image-2-2k ${episodeVisualReferenceLabel}生成${
-        shotIds?.length ? `（${shotIds.length} 张）` : ""
-      }`,
-    );
+    setBusy("ensemble-detect");
+    try {
+      const result = await api<{ units: DashboardData["ensembleBlockingUnits"] }>("/api/ensemble-blocking/detect", {
+        method: "POST",
+        body: JSON.stringify({ projectId: selectedProjectId, episodeNumber: storyboardEpisode, scopeId: storyboardScopeId ?? undefined }),
+      });
+      await refresh();
+      setToast({ tone: "ok", text: result.units.length ? `已识别 ${result.units.length} 个同场景三人以上群像站位单元` : "本集没有需要自动触发的同场景三人群像" });
+    } catch (error) { setToast({ tone: "error", text: error instanceof Error ? error.message : "群像站位检测失败" }); }
+    finally { setBusy(null); }
+  };
+
+  const prepareEnsembleBlueprint = async (id: string) => {
+    setBusy(`ensemble-prepare-${id}`);
+    try {
+      await api(`/api/ensemble-blocking/${id}/prepare`, { method: "POST", body: "{}" });
+      await refresh();
+      setToast({ tone: "ok", text: "已根据拆镜与线稿重建俯视蓝图和群像空间清单" });
+    } catch (error) { setToast({ tone: "error", text: error instanceof Error ? error.message : "群像站位操作失败" }); }
+    finally { setBusy(null); }
+  };
+
+  const runEnsembleOneClick = async (id: string) => {
+    setBusy(`ensemble-run-${id}`);
+    try {
+      const result = await api<{ message: string }>(`/api/ensemble-blocking/${id}/run`, { method: "POST", body: "{}" });
+      await refresh();
+      setToast({ tone: "ok", text: result.message });
+    } catch (error) { setToast({ tone: "error", text: error instanceof Error ? error.message : "群像参考图一键生成启动失败" }); }
+    finally { setBusy(null); }
+  };
+
+  const runEpisodeEnsembleOneClick = async () => {
+    if (!selectedProjectId) return;
+    setBusy("ensemble-run-episode");
+    try {
+      const result = await api<{ message: string }>("/api/ensemble-blocking/run-episode", { method: "POST", body: JSON.stringify({ projectId: selectedProjectId, episodeNumber: storyboardEpisode, scopeId: storyboardScopeId ?? undefined }) });
+      await refresh(); setToast({ tone: "ok", text: result.message });
+    } catch (error) { setToast({ tone: "error", text: error instanceof Error ? error.message : "本集群像参考图启动失败" }); }
+    finally { setBusy(null); }
+  };
+
+  const resumeEnsembleRun = async (id: string) => {
+    setBusy(`ensemble-resume-${id}`);
+    try { await api(`/api/ensemble-blocking/${id}/resume`, { method: "POST", body: "{}" }); await refresh(); setToast({ tone: "ok", text: "已恢复群像参考图自动化" }); }
+    catch (error) { setToast({ tone: "error", text: error instanceof Error ? error.message : "恢复失败" }); }
+    finally { setBusy(null); }
   };
 
   const sendStoryboardsToVideo = async (
@@ -2362,6 +4085,9 @@ export default function Home() {
       platform === "jimeng"
         ? jimengAccountName(accountId, data?.settings)
         : xiaoyunqueAccountName(accountId, data?.settings);
+    const selectedShotSet = new Set(shotIds ?? visibleStoryboardShots.map((shot) => shot.id));
+    const hasEnsemblePackage = (data?.ensembleBlockingUnits ?? []).some((unit) => selectedShotSet.has(unit.shotId));
+    if (hasEnsemblePackage && !window.confirm("请确认已核对人物资产、场景资产、音频、两张角色群像站位参考图和最终拆镜提示词。\n\n确认群像包并发送？")) return;
     const key = `send-video-${platform}-${
       `${accountId}-`
     }${shotIds?.[0] ?? "episode"}`;
@@ -2373,10 +4099,12 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
             platform,
             jimengAccountId: accountId,
             xiaoyunqueAccountId: accountId,
             shotIds,
+            confirmEnsembleBlocking: hasEnsemblePackage,
           }),
         }),
       shotIds?.length
@@ -2390,19 +4118,21 @@ export default function Home() {
 
   const generateMissingAssets = async (
     slotIds?: string[],
-    provider: "auto" | "grsai" | "cyber" = "auto",
+    provider: "auto" | "grsai" = "auto",
   ) => {
     if (!selectedProjectId) return;
     const count = slotIds?.length ?? generatableStoryboardSlots.length;
     const isGrsai = provider === "grsai";
-    const isCyber = provider === "cyber";
+    const fallbackMessage = isGrsai
+      ? `已交给 GRS AI · gpt-image-2 生成 ${count} 张资产图，完成后会自动回填`
+      : `已交给本机 Codex 排队生成 ${count} 张资产图；如需使用 GRS AI，请选择“GRS生成”`;
     await runAction(
       slotIds?.length
-        ? `${isGrsai ? "grsai" : isCyber ? "cyber" : "codex"}-asset-${slotIds[0]}`
-        : `${isGrsai ? "grsai" : isCyber ? "cyber" : "codex"}-assets`,
+        ? `${isGrsai ? "grsai" : "codex"}-asset-${slotIds[0]}`
+        : `${isGrsai ? "grsai" : "codex"}-assets`,
       async () => {
         const selectedSlots = slotIds?.length
-          ? projectStoryboardSlots.filter((slot) => slotIds.includes(slot.id))
+          ? allProjectStoryboardSlots.filter((slot) => slotIds.includes(slot.id))
           : generatableStoryboardSlots;
         const preproduction = selectedSlots.filter((slot) => slot.projectAssetVariantId || slot.costumeBoardId);
         if (preproduction.length) {
@@ -2428,6 +4158,7 @@ export default function Home() {
               body: JSON.stringify({
                 projectId: selectedProjectId,
                 episodeNumber: storyboardEpisode,
+                scopeId: storyboardScopeId ?? undefined,
                 slotIds: storyboardSlots.map((slot) => slot.id),
                 provider,
               }),
@@ -2437,14 +4168,13 @@ export default function Home() {
         }
         return api("/api/storyboards/generate-assets", {
           method: "POST",
-          body: JSON.stringify({ projectId: selectedProjectId, episodeNumber: storyboardEpisode, slotIds, provider }),
+          body: JSON.stringify({ projectId: selectedProjectId, episodeNumber: storyboardEpisode, scopeId: storyboardScopeId ?? undefined, slotIds, provider }),
         });
       },
-      isGrsai
-        ? `已交给 GRS AI · gpt-image-2 生成 ${count} 张资产图，完成后会自动回填`
-        : isCyber
-          ? `已交给 Cyber · gpt-image-2-2k 生成 ${count} 张资产图，完成后会自动回填`
-        : `已交给本机 Codex 排队生成 ${count} 张资产图；网络失败会自动切换 GRS AI`,
+      (result) =>
+        result && typeof result === "object" && "message" in result && typeof result.message === "string"
+          ? result.message
+          : fallbackMessage,
     );
   };
 
@@ -2468,6 +4198,7 @@ export default function Home() {
           body: JSON.stringify({
             projectId: selectedProjectId,
             episodeNumber: storyboardEpisode,
+            scopeId: storyboardScopeId ?? undefined,
             slotIds: slots.map((slot) => slot.id),
             provider,
           }),
@@ -2478,8 +4209,11 @@ export default function Home() {
     );
   };
 
-  const openStoryboardEpisode = async (episodeNumber: number) => {
-    setStoryboardEpisode(episodeNumber);
+  const openStoryboardVersion = async (scopeId: string) => {
+    const scope = projectStoryboardScopes.find((item) => item.id === scopeId);
+    if (!scope) return;
+    setStoryboardScopeId(scope.id);
+    setStoryboardEpisode(scope.episodeNumber);
     if (!selectedProjectId) return;
     try {
       const result = await api<{ count: number }>(
@@ -2488,7 +4222,8 @@ export default function Home() {
           method: "POST",
           body: JSON.stringify({
             projectId: selectedProjectId,
-            episodeNumber,
+            episodeNumber: scope.episodeNumber,
+            scopeId: scope.id,
           }),
         },
       );
@@ -2554,11 +4289,31 @@ export default function Home() {
 
         <button
           type="button"
-          className={`inspiration-sidebar-entry ${activeSurface === "inspiration" ? "active" : ""}`}
-          onClick={() => setActiveSurface("inspiration")}
+          className={`download-sidebar-entry knowledge-sidebar-entry ${activeSurface === "knowledge" ? "active" : ""}`}
+          onClick={() => setActiveSurface("knowledge")}
         >
-          <span><Lightbulb size={18} /></span>
-          <span><strong>灵感漫剧</strong><small>一句话创建独立项目</small></span>
+          <span><Database size={18} /></span>
+          <span><strong>剧本资料库</strong><small>素材 → 案例 → 机制</small></span>
+          <ArrowRight size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`download-sidebar-entry ${activeSurface === "builder" ? "active" : ""}`}
+          onClick={() => setActiveSurface("builder")}
+        >
+          <span><BookOpen size={18} /></span>
+          <span><strong>构建剧本</strong><small>原著 → 人物 → 五集写改</small></span>
+          <ArrowRight size={14} />
+        </button>
+
+        <button
+          type="button"
+          className={`download-sidebar-entry task-center-sidebar-entry ${activeSurface === "tasks" ? "active" : ""}`}
+          onClick={() => setActiveSurface("tasks")}
+        >
+          <span><CircleDot size={18} /></span>
+          <span><strong>任务中心</strong><small>总控 · 飞书 · Codex</small></span>
           <ArrowRight size={14} />
         </button>
 
@@ -2569,9 +4324,16 @@ export default function Home() {
         <nav className="project-nav" aria-label="项目">
           <p className="nav-label">项目空间</p>
           {data.projects.map((project) => {
-            const count = data.tasks.filter((task) => task.projectId === project.id).length;
+            const count = data.tasks.filter((task) => task.projectId === project.id && task.scopeKind !== "remake").length;
+            const sceneDefinitionIds = new Set(data.projectAssetDefinitions
+              .filter((definition) => definition.projectId === project.id && definition.kind === "scene" && definition.status !== "archived")
+              .map((definition) => definition.id));
+            const sceneCount = sceneDefinitionIds.size;
+            const sceneImageCount = data.projectAssetVariants.filter((variant) =>
+              sceneDefinitionIds.has(variant.assetId) && variant.status === "ready" && Boolean(variant.imagePath),
+            ).length;
             return (
-              <div key={project.id} className={`project-item-wrap ${activeSurface !== "inspiration" && project.id === selectedProjectId ? "active" : ""}`}>
+              <div key={project.id} className={`project-item-wrap ${!["knowledge", "builder", "tasks"].includes(activeSurface) && project.id === selectedProjectId ? "active" : ""}`}>
                 <button
                   className="project-item"
                   onClick={() => {
@@ -2583,7 +4345,7 @@ export default function Home() {
                   <span className="project-icon"><Layers3 size={16} /></span>
                   <span className="project-copy">
                     <strong>{project.name}</strong>
-                    <small>{count} 个镜头任务</small>
+                    <small>{count} 个镜头任务{sceneCount ? ` · ${sceneCount} 场景 / ${sceneImageCount} 图` : ""}</small>
                   </span>
                 </button>
                 <button
@@ -2597,8 +4359,8 @@ export default function Home() {
                   }}
                 ><MoreHorizontal size={16} /></button>
                 {projectMenuId === project.id && <div className="project-menu" onClick={(event) => event.stopPropagation()}>
-                  <button type="button" className="danger" disabled={busy === `delete-project-${project.id}`} onClick={() => void removeProject(project)}><Trash2 size={14} /> 删除项目</button>
-                  <small>只从列表移除，保留本机文件</small>
+                  <button type="button" className="danger" disabled={busy === `archive-project-${project.id}`} onClick={() => void archiveProject(project)}><Archive size={14} /> 归档项目</button>
+                  <small>停止项目执行并从活动列表移除，保留本机文件</small>
                 </div>}
               </div>
             );
@@ -2617,13 +4379,27 @@ export default function Home() {
       </aside>
 
       <section className="workspace">
-        {activeSurface !== "inspiration" && <nav className="surface-switcher" aria-label="项目工作区">
+        {!["knowledge", "builder"].includes(activeSurface) && <nav className="surface-switcher" aria-label="项目工作区">
+          <button
+            type="button"
+            className={activeSurface === "tasks" ? "active" : ""}
+            onClick={() => setActiveSurface("tasks")}
+          >
+            <CircleDot size={15} /> 任务中心
+          </button>
           <button
             type="button"
             className={activeSurface === "writing" ? "active" : ""}
             onClick={() => setActiveSurface("writing")}
           >
             <Upload size={15} /> 剧本转分镜
+          </button>
+          <button
+            type="button"
+            className={activeSurface === "assets" ? "active" : ""}
+            onClick={() => { setAssetLibraryTab("catalog"); setActiveSurface("assets"); }}
+          >
+            <ImagePlus size={15} /> 资产库
           </button>
           <button
             type="button"
@@ -2640,52 +4416,38 @@ export default function Home() {
             <Scissors size={15} /> 自动剪辑
           </button>
         </nav>}
-        {activeSurface !== "inspiration" && <header className="topbar">
+        {!["knowledge", "builder"].includes(activeSurface) && <header className="topbar">
           <div>
             <p className="eyebrow">
-              {activeSurface === "inspiration"
-                ? "从一句话到剧本"
-                : activeSurface === "writing"
+              {activeSurface === "writing"
                   ? "从成稿到分镜"
+                : activeSurface === "tasks"
+                  ? "全局总控"
+                : activeSurface === "assets"
+                  ? "全剧资产管理"
                 : activeSurface === "production"
                   ? "视频素材调度台"
                   : "剪映自动剪辑台"}
             </p>
-            <h1>{selectedProject?.name ?? "欢迎来到片场引擎"}</h1>
-            {selectedProject && activeSurface === "inspiration" && (
-              <div className="project-output-path">
-                <Lightbulb size={13} />
-                <span>短片流程：8 步编剧 → 导演定调 → 节奏 → 剧本微调 → 分镜 → 九列表 + AI 生成包</span>
-              </div>
-            )}
+            <h1>{activeSurface === "tasks" ? "任务中心" : selectedProject?.name ?? "片场引擎"}</h1>
             {selectedProject && activeSurface === "writing" && (
               <div className="project-output-path">
                 <Upload size={13} />
                 <span>剧本流程：上传成稿 → 按集数归档 → 选择 15 / 30 秒拆镜 → 自动关联故事板与视频</span>
               </div>
             )}
-            {selectedProject && activeSurface === "production" && (
+            {selectedProject && activeSurface === "tasks" && (
               <div className="project-output-path">
-                <FolderOpen size={13} />
-                <span title={selectedProject.videoOutputRoot}>
-                  视频归档：
-                  {selectedProject.videoOutputRoot || "尚未设置"}
-                  {" / <集数> / <集数>-shot XX.mp4"}
-                </span>
-                <button type="button" onClick={() => setShowSettings(true)}>
-                  修改
-                </button>
+                <CircleDot size={13} />
+                <span>跨项目总控</span>
               </div>
             )}
-            {selectedProject && activeSurface === "editing" && (
+            {selectedProject && activeSurface === "assets" && (
               <div className="project-output-path">
-                <Scissors size={13} />
-                <span title={projectRoughCutSettings?.draftRoot || undefined}>
-                  剪映草稿：{projectRoughCutSettings?.draftRoot || "自动探测本机剪映草稿目录"}
+                <FolderOpen size={13} />
+                <span title={`${selectedProject.rootPath}/资料库`}>
+                  资产事实源：{selectedProject.rootPath}/资料库
                 </span>
-                <button type="button" onClick={() => setShowSettings(true)}>
-                  修改
-                </button>
               </div>
             )}
           </div>
@@ -2693,7 +4455,10 @@ export default function Home() {
             <button
               className="secondary-button"
               disabled={!selectedProjectId}
-              onClick={() => setShowStoryboardImport(true)}
+              onClick={() => {
+                setStoryboardImportStatus(null);
+                setShowStoryboardImport(true);
+              }}
             >
               <Layers3 size={17} /> 导入分镜提示词
             </button>
@@ -2724,23 +4489,37 @@ export default function Home() {
             </button>
           </div>}
         </header>}
+        {selectedProject && !["tasks", "knowledge", "builder"].includes(activeSurface) && <ProjectVisualStyleBar
+          key={`${selectedProject.id}-visual-style`}
+          project={selectedProject}
+          onSaved={() => void loadDashboard()}
+          onToast={(tone, text) => setToast({ tone, text })}
+        />}
 
-        {selectedProject ? (
-          activeSurface === "inspiration" ? (
-            <InspirationWorkbench
-              key={selectedProject.id}
-              project={selectedProject}
-              onProjectCreated={openCreatedProject}
-              onOpenProduction={() => setActiveSurface("production")}
-              onToast={(tone, text) => setToast({ tone, text })}
-            />
-          ) : activeSurface === "writing" ? (
+        {activeSurface === "knowledge" ? (
+          <ScriptKnowledgeWorkbench
+            projects={data.projects}
+            selectedProjectId={selectedProjectId}
+            onToast={showLocalToast}
+            renderSources={(openPairing) => <DownloadCenter onToast={showLocalToast} onOpenKnowledge={openPairing} />}
+          />
+        ) : activeSurface === "builder" ? (
+          <ScriptBuilderWorkbench projects={data.projects} selectedProjectId={selectedProjectId} onSelectProject={setSelectedProjectId} />
+        ) : activeSurface === "tasks" ? (
+          <WorkCenter
+            projects={data.projects}
+            selectedProjectId={selectedProjectId}
+            onToast={(tone, text) => setToast({ tone: tone === "success" ? "ok" : "error", text })}
+          />
+        ) : selectedProject ? (
+          activeSurface === "writing" ? (
+            projectStoryboardAutomationSettings ?
             <ScriptPipelineWorkbench
               key={selectedProject.id}
               project={selectedProject}
               usesOverseasWorkflow={selectedProjectUsesOverseasWorkflow}
               storyboardAutomationSettings={projectStoryboardAutomationSettings}
-              storyboardShots={projectStoryboardShots}
+              storyboardShots={allProjectStoryboardShots}
               projectAssetPlan={projectAssetPlan}
               projectAssetDefinitions={projectAssetDefinitions}
               projectAssetVariants={projectAssetVariants}
@@ -2753,20 +4532,58 @@ export default function Home() {
                 );
               }}
               onOpenAssetLibrary={() => {
-                setActiveSurface("production");
+                setAssetLibraryTab("generate");
+                setActiveSurface("assets");
                 window.setTimeout(
-                  () => document.getElementById("project-asset-library")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+                  () => document.getElementById("asset-library-shell")?.scrollIntoView({ behavior: "smooth", block: "start" }),
                   0,
                 );
               }}
               onToast={(tone, text) => setToast({ tone, text })}
             />
+            : <p role="status">正在等待项目写作配置，请确认本地核心服务已更新。</p>
           ) : <>
+            {activeSurface === "assets" && <div id="asset-library-shell" className="asset-library-shell">
+              <nav className="asset-library-tabs" aria-label="资产库分区">
+                <button type="button" className={assetLibraryTab === "catalog" ? "active" : ""} onClick={() => setAssetLibraryTab("catalog")}><Library size={14} /><span>全部资产</span><b>{projectAssetVariants.length}</b></button>
+                <button type="button" className={assetLibraryTab === "generate" ? "active" : ""} onClick={() => setAssetLibraryTab("generate")}><Sparkles size={14} /><span>生成与清单</span></button>
+                <button type="button" className={assetLibraryTab === "characters" ? "active" : ""} onClick={() => setAssetLibraryTab("characters")}><Users size={14} /><span>角色版本</span></button>
+                <button type="button" className={assetLibraryTab === "scenes" ? "active" : ""} onClick={() => setAssetLibraryTab("scenes")}><ImagePlus size={14} /><span>场景版本</span></button>
+              </nav>
+              {assetLibraryTab === "catalog" && <ProjectAssetCatalogPanel
+                project={selectedProject}
+                definitions={projectAssetDefinitions}
+                variants={projectAssetVariants}
+                occurrences={projectAssetOccurrences}
+                busy={busy}
+                onGenerate={generateDevelopmentAssets}
+                onUploadReference={uploadProjectAssetReference}
+                onUploadImage={uploadProjectAssetVariantImage}
+                onReveal={revealProjectAssetVariant}
+              />}
+              {assetLibraryTab === "generate" && (projectStoryboardAutomationSettings ? <ScriptPipelineWorkbench
+                key={`${selectedProject.id}-asset-workspace`}
+                view="assets"
+                project={selectedProject}
+                usesOverseasWorkflow={selectedProjectUsesOverseasWorkflow}
+                storyboardAutomationSettings={projectStoryboardAutomationSettings}
+                storyboardShots={projectStoryboardShots}
+                projectAssetPlan={projectAssetPlan}
+                projectAssetDefinitions={projectAssetDefinitions}
+                projectAssetVariants={projectAssetVariants}
+                onOpenStoryboards={(episodeNumber) => { if (episodeNumber != null) setStoryboardEpisode(episodeNumber); setActiveSurface("production"); }}
+                onOpenAssetLibrary={() => setAssetLibraryTab("catalog")}
+                onToast={(tone, text) => setToast({ tone, text })}
+              /> : <p role="status">正在等待项目写作配置，请确认本地核心服务已更新。</p>)}
+              {assetLibraryTab === "characters" && <CharacterAssetLibraryPanel key={selectedProject.id} project={selectedProject} />}
+              {assetLibraryTab === "scenes" && <SceneAssetLibraryPanel project={selectedProject} />}
+            </div>}
+
             {activeSurface === "production" && <>
             <section className="overview-grid">
               <article className="metric-card">
                 <span className="metric-icon violet"><MonitorPlay size={19} /></span>
-                <div><small>全部镜头</small><strong>{projectTasks.length}</strong></div>
+                <div><small>生成任务</small><strong>{currentProjectDeliveryTasks.length}</strong></div>
                 <em>{projectEpisodes.length} 集</em>
               </article>
               <article className="metric-card">
@@ -2777,247 +4594,34 @@ export default function Home() {
               <article className="metric-card">
                 <span className="metric-icon green"><Check size={19} /></span>
                 <div><small>已下载</small><strong>{completed}</strong></div>
-                <em>{projectTasks.length ? Math.round((completed / projectTasks.length) * 100) : 0}% 完成</em>
+                <em>{currentProjectDeliveryTasks.length ? Math.round((completed / currentProjectDeliveryTasks.length) * 100) : 0}% 完成</em>
               </article>
-              <article className="metric-card">
+              <button
+                type="button"
+                className="metric-card metric-card-action"
+                aria-label={`查看 ${pausedFailureCount} 个连续失败三次以上的暂停任务`}
+                onClick={() => document.getElementById("failure-task-list")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+              >
                 <span className="metric-icon amber"><AlertTriangle size={19} /></span>
-                <div><small>需要处理</small><strong>{attention}</strong></div>
-                <em>不会重复扣费</em>
-              </article>
+                <div><small>需要处理</small><strong>{pausedFailureCount}</strong></div>
+                <em>失败 ≥3 次</em>
+              </button>
             </section>
             </>}
 
             {activeSurface === "editing" && <>
-            <section className="rough-cut-panel">
-              <div className="rough-cut-head">
-                <div>
-                  <p className="eyebrow">自动智能粗剪</p>
-                  <h2>每 10 集一份剪映草稿</h2>
-                  <small>
-                    按集数 → Shot 排序，只保守去除明显坏头坏尾，素材仍从原目录读取。
-                  </small>
-                </div>
-                <div className="rough-cut-master">
-                  <span>{projectRoughCutSettings?.enabled ? "自动刷新已开启" : "默认关闭"}</span>
-                  <button
-                    type="button"
-                    aria-label={projectRoughCutSettings?.enabled ? "停用自动粗剪" : "启用自动粗剪"}
-                    className={projectRoughCutSettings?.enabled ? "toggle on" : "toggle"}
-                    disabled={busy === "rough-cut-settings"}
-                    onClick={() => updateRoughCutSettings(
-                      { enabled: !projectRoughCutSettings?.enabled },
-                      projectRoughCutSettings?.enabled ? "自动粗剪已停用" : "已启用；首次仅生成分析预览",
-                    )}
-                  ><span /></button>
-                </div>
-              </div>
-
-              <div className="subtitle-erase-strip">
-                <div className="subtitle-erase-summary">
-                  <ShieldCheck size={19} />
-                  <div>
-                    <strong>SoundView 智能擦除 · 剪映前置</strong>
-                    <small>只上传明确检测到硬字幕的视频；成片以“原名-智能擦除.mp4”回存原文件夹，原片永不覆盖。</small>
-                  </div>
-                </div>
-                <div className="subtitle-erase-controls">
-                  <button className="secondary-button" disabled={busy === "soundview-login"} onClick={() => void runAction(
-                    "soundview-login", () => api("/api/subtitle-erase/open-login", { method: "POST" }),
-                    "已打开片场引擎专用 SoundView 登录窗口",
-                  )}><LogIn size={14} />登录 SoundView</button>
-                  <label>
-                    <span>{projectSubtitleEraseSettings?.enabled ? "字幕检测已启用" : "字幕检测已停用"}</span>
-                    <button type="button" className={projectSubtitleEraseSettings?.enabled ? "toggle on" : "toggle"}
-                      disabled={busy === "subtitle-erase-settings"}
-                      onClick={() => updateSubtitleEraseSettings({ enabled: !projectSubtitleEraseSettings?.enabled },
-                        projectSubtitleEraseSettings?.enabled ? "已停用字幕检测" : "已启用字幕检测")}
-                    ><span /></button>
-                  </label>
-                  <label>
-                    <span>{projectSubtitleEraseSettings?.autoSubmitConfirmed ? "自动付积分已确认" : "自动上传未确认"}</span>
-                    <button type="button" className={projectSubtitleEraseSettings?.autoSubmitConfirmed ? "toggle on" : "toggle"}
-                      disabled={busy === "subtitle-erase-settings"}
-                      onClick={() => {
-                        const enable = !projectSubtitleEraseSettings?.autoSubmitConfirmed;
-                        if (enable && !window.confirm("确认允许片场引擎把检测到硬字幕的视频上传 SoundView？服务目前约 50 积分/分钟，处理结果会下载回原文件夹且不覆盖原片。")) return;
-                        updateSubtitleEraseSettings({ autoSubmitConfirmed: enable, confirmPointSpend: enable },
-                          enable ? "已确认自动字幕擦除积分消费" : "已停止自动上传与积分消费");
-                      }}
-                    ><span /></button>
-                  </label>
-                </div>
-                {projectSubtitleEraseJobs.length > 0 && (
-                  <details className="subtitle-erase-jobs">
-                    <summary>查看 {projectSubtitleEraseJobs.length} 条字幕检测 / 擦除记录</summary>
-                    <div>
-                      {projectSubtitleEraseJobs.map((job) => {
-                        const jobBusy = busy === `subtitle-erase-${job.id}`;
-                        return <article key={job.id}>
-                          <div>
-                            <strong>{formatEpisode(job.episodeNumber)} · {formatShot(job.shotNumber)}</strong>
-                            <span className={`subtitle-job-status subtitle-job-${job.status}`}>{subtitleEraseStatusMeta[job.status]}</span>
-                            <small title={job.processedPath ?? job.sourcePath}>
-                              {job.status === "completed" ? `轨道使用：${job.processedPath}` : job.detectionReasons.join("；") || job.errorMessage || job.sourcePath}
-                            </small>
-                          </div>
-                          {job.status === "needs_review" && <div className="subtitle-job-actions">
-                            <button disabled={jobBusy} onClick={() => resolveSubtitleJob(job.id, true)}>有字幕，擦除</button>
-                            <button disabled={jobBusy} onClick={() => resolveSubtitleJob(job.id, false)}>无字幕，用原片</button>
-                          </div>}
-                          {(["failed", "waiting_login", "needs_reconcile"].includes(job.status)) && <button className="secondary-button" disabled={jobBusy}
-                            onClick={() => {
-                              const reconcile = job.status === "needs_reconcile";
-                              if (reconcile && !window.confirm("请先在 SoundView“我的作品”确认这条视频没有正在处理或已完成的任务。确认网站没有同一任务，再重新提交，避免重复扣积分。")) return;
-                              void runAction(`subtitle-erase-${job.id}`,
-                                () => api(`/api/subtitle-erase/${job.id}/retry`, {
-                                  method: "POST", body: JSON.stringify({ confirmNoExistingTask: reconcile }),
-                                }), "已重新排队");
-                            }}
-                          ><RefreshCw size={13} />重试</button>}
-                        </article>;
-                      })}
-                    </div>
-                  </details>
-                )}
-              </div>
-
-              {!projectRoughCuts.length ? (
-                <div className="rough-cut-empty">
-                  <Film size={22} />
-                  <div>
-                    <strong>{projectRoughCutSettings?.enabled ? "正在检查已下载集数…" : "尚未启用自动粗剪"}</strong>
-                    <small>启用后会先生成分析清单，不会直接覆盖任何剪映草稿。</small>
-                  </div>
-                </div>
-              ) : (
-                <div className="rough-cut-grid">
-                  {projectRoughCuts.map((batch) => {
-                    const isBusy = busy === `rough-cut-${batch.id}` || busy === `rough-cut-conflict-${batch.id}`;
-                    const cutSaved = Math.max(0, batch.sourceDurationSec - batch.cutDurationSec);
-                    return (
-                      <article className={`rough-cut-card rough-cut-${batch.status}`} key={batch.id}>
-                        <div className="rough-cut-card-head">
-                          <div>
-                            <strong>EP{String(batch.batchStart).padStart(3, "0")}–{String(batch.batchEnd).padStart(3, "0")}</strong>
-                            <small>{batch.draftName}</small>
-                          </div>
-                          <span className="rough-cut-status">{roughCutStatusMeta[batch.status]}</span>
-                        </div>
-                        <div className="rough-cut-stats">
-                          <span><b>{batch.completedEpisodes.length}</b>/10 集已就绪</span>
-                          <span>{formatDuration(batch.sourceDurationSec)} → {formatDuration(batch.cutDurationSec)}</span>
-                          <span>去除 {formatDuration(cutSaved)}</span>
-                          <span>{batch.manualReviewCount} 条待人工检查</span>
-                          <span>AI 请求 {batch.visionRequestCount} · 缓存 {batch.visionCacheHitCount}</span>
-                          <span>{batch.visionInputTokens + batch.visionOutputTokens} tokens · 失败 {batch.visionFailureCount}</span>
-                        </div>
-                        {batch.missingEpisodes.length > 0 && (
-                          <div className="rough-cut-missing">
-                            {batch.missingEpisodes.map((episode) => (
-                              <span key={episode.episodeNumber}>
-                                {formatEpisode(episode.episodeNumber)}：{episode.reason}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {batch.items?.length ? (
-                          <details className="rough-cut-items">
-                            <summary>查看 {batch.items.length} 个镜头的选版与裁切</summary>
-                            <div>
-                              {batch.items.map((item) => (
-                                <p key={item.id} title={`${item.sourcePath}\n${item.reasons.join("；")}`}>
-                                  <strong>{formatEpisode(item.episodeNumber)} · {formatShot(item.shotNumber)}</strong>
-                                  <span>{formatDuration(item.sourceDurationSec)} → {item.keepStartSec.toFixed(2)}s–{item.keepEndSec.toFixed(2)}s</span>
-                                  <em>
-                                    {item.subtitleErased ? "已擦字幕" : item.manualReview ? "需检查" : `${Math.round(item.confidence * 100)}%`}
-                                    {item.axisCorrections.length ? ` · 越轴镜像 ${item.axisCorrections.length} 段` : ""}
-                                  </em>
-                                </p>
-                              ))}
-                            </div>
-                          </details>
-                        ) : null}
-                        {batch.errorMessage && <p className="rough-cut-error"><AlertTriangle size={14} />{batch.errorMessage}</p>}
-                        {batch.draftPath && <p className="rough-cut-path" title={batch.draftPath}><FolderOpen size={13} />{batch.draftPath}</p>}
-                        <div className="rough-cut-actions">
-                          {batch.status === "preview_ready" && !projectRoughCutSettings?.installConfirmed && !batch.draftPath && (
-                            <button className="primary-button" disabled={isBusy} onClick={() => void rebuildRoughCut(batch.id, true)}>
-                              {isBusy ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}生成单次测试草稿
-                            </button>
-                          )}
-                          {batch.status === "preview_ready" && !projectRoughCutSettings?.installConfirmed && batch.draftPath && (
-                            <button className="primary-button" disabled={isBusy} onClick={() => void runAction(
-                              `rough-cut-${batch.id}`,
-                              () => api(`/api/rough-cuts/${batch.id}/confirm-install`, { method: "POST" }),
-                              "测试已确认，后续完成集会自动刷新",
-                            )}><Check size={15} />已在剪映打开，启用后续自动安装</button>
-                          )}
-                          {projectRoughCutSettings?.installConfirmed && !["paused_external_edit", "locked"].includes(batch.status) && (
-                            <button className="secondary-button" disabled={isBusy} onClick={() => void rebuildRoughCut(batch.id)}>
-                              <RefreshCw size={15} />手工重建
-                            </button>
-                          )}
-                          {batch.status === "paused_external_edit" && <>
-                            <button className="secondary-button" disabled={isBusy} onClick={() => resolveRoughCutEdit(batch.id, "lock")}>锁定当前草稿</button>
-                            <button className="secondary-button" disabled={isBusy} onClick={() => resolveRoughCutEdit(batch.id, "preserve_and_regenerate")}>保留人工版并新建</button>
-                            <button className="danger-button" disabled={isBusy} onClick={() => resolveRoughCutEdit(batch.id, "discard_and_regenerate")}>放弃改动后重建</button>
-                          </>}
-                          {projectCaptionSettings?.enabled && batch.draftPath && batch.completedEpisodes.map((episodeNumber) => (
-                            <button className="secondary-button" key={`caption-${episodeNumber}`}
-                              disabled={busy === `caption-${batch.id}-${episodeNumber}`}
-                              onClick={() => queueCaptionJob(batch.id, episodeNumber)}>
-                              <FileText size={14} />{formatEpisode(episodeNumber)} 字幕
-                            </button>
-                          ))}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            <section className="caption-panel">
-              <div className="rough-cut-head">
-                <div>
-                  <p className="eyebrow">剪映智能字幕 · Codex 校对</p>
-                  <h2>识别字幕后按剧本执行十六条验收规则</h2>
-                  <small>不使用 OpenAI API Key；Codex 直接操作剪映，保留默认位置和字体，竖屏十二号、横屏六号。</small>
-                </div>
-                <div className="rough-cut-master">
-                  <span>{projectCaptionSettings?.enabled ? "字幕工单已启用" : "默认关闭"}</span>
-                  <button type="button" className={projectCaptionSettings?.enabled ? "toggle on" : "toggle"}
-                    disabled={busy === "caption-settings"}
-                    onClick={() => updateCaptionSettings({ enabled: !projectCaptionSettings?.enabled },
-                      projectCaptionSettings?.enabled ? "已停用自动字幕工单" : "已启用 Codex 字幕工单")}
-                  ><span /></button>
-                </div>
-              </div>
-              <div className="caption-rules-summary">
-                <ShieldCheck size={18} />
-                <span>无标点 · 无阿拉伯数字 · 无空格 · 单行 · 声头声尾对齐 · 无缺失/重叠 · 他她它正确 · 敏感词替代</span>
-              </div>
-              {projectCaptionJobs.length ? <div className="caption-job-grid">
-                {projectCaptionJobs.map((job) => <article key={job.id}>
-                  <div>
-                    <strong>{formatEpisode(job.episodeNumber)} · {captionStatusMeta[job.status]}</strong>
-                    <small title={job.scriptPath}>剧本：{job.scriptPath}</small>
-                    <small title={job.draftPath}>草稿：{job.draftName || job.draftPath}</small>
-                  </div>
-                  <span>{job.recognitionCueCount} 条字幕 · {job.issueCount} 个问题</span>
-                  {job.errorMessage && <p><AlertTriangle size={13} />{job.errorMessage}</p>}
-                  {job.issues.slice(0, 4).map((issue, index) => <p key={`${issue.code}-${index}`}>
-                    {issue.cueIndex === null ? "全局" : `第${issue.cueIndex + 1}条`}：{issue.message}
-                  </p>)}
-                  {job.codexDeepLink && !["verified", "applied"].includes(job.status) &&
-                    <button className="secondary-button" onClick={() => { window.location.href = job.codexDeepLink; }}>
-                      <ExternalLink size={14} />在 Codex 中继续
-                    </button>}
-                </article>)}
-              </div> : <div className="rough-cut-empty">
-                <FileText size={22} /><div><strong>尚无字幕工单</strong><small>粗剪集完成后，可从对应草稿卡片创建。</small></div>
-              </div>}
-            </section>
+            {selectedProject && <AutoEditWorkflow
+              key={selectedProject.id}
+              projectId={selectedProject.id}
+              projectName={selectedProject.name}
+              availableEpisodeNumbers={[...new Set(currentProjectDeliveryTasks
+                .filter((task) => Boolean(task.outputPath))
+                .map((task) => task.episodeNumber))].sort((left, right) => left - right)}
+              videoOutputRoot={selectedProject.videoOutputRoot}
+              draftRoot={projectRoughCutSettings?.draftRoot ?? ""}
+              onProjectSettingsSaved={() => void loadDashboard()}
+              onToast={(tone, text) => setToast({ tone, text })}
+            />}
             </>}
 
             {activeSurface === "production" && <>
@@ -3025,29 +4629,40 @@ export default function Home() {
               <div className="storyboard-head">
                 <div>
                   <p className="eyebrow">导演视觉参考</p>
-                  <h2>一段 shot · 一张{episodeVisualReferenceLabel}</h2>
-                  <small>
-                    {episodeUsesCharacterStaging
-                      ? "Seedance 2.5 · 资产完成后手选无字角色站位图、白膜故事板或全中文线稿故事板"
-                      : "Seedance 2.0 · 横向 9:8 母版，4×2 排列，内部为 8 个 9:16 竖屏小格"}
-                  </small>
+                  <h2>分镜视觉参考</h2>
+                  <div className="storyboard-meta-row" aria-label="当前版本与输出规格">
+                    <span>{episodeUsesCharacterStaging ? "Seedance 2.5" : "Seedance 2.0"}</span>
+                    <span>{visibleStoryboardShots.length} Shot</span>
+                    <span>3 种参考模式</span>
+                    <span
+                      className="source-status"
+                      title={selectedStoryboardScope?.kind === "remake" &&
+                        (selectedStoryboardScope.preview as { directStoryboardImport?: boolean }).directStoryboardImport
+                          ? `${storyboardVersionLabel(selectedStoryboardScope)} · 已替换当前拆镜`
+                          : visibleStoryboardLineage?.lineageStatus === "verified"
+                            ? `批准剧本 v${visibleStoryboardLineage.sourceArtifactVersion} → 拆镜 v${visibleStoryboardLineage.breakdownArtifactVersion}`
+                            : "手动导入"}
+                    >
+                      {selectedStoryboardScope?.kind === "remake" &&
+                      (selectedStoryboardScope.preview as { directStoryboardImport?: boolean }).directStoryboardImport
+                        ? "当前拆镜"
+                        : visibleStoryboardLineage?.lineageStatus === "verified"
+                          ? "来源已锁定"
+                          : "手动导入"}
+                    </span>
+                  </div>
                 </div>
                 <div className="storyboard-actions">
                   <label className="select-field">
                     <select
-                      value={storyboardEpisode}
+                      value={storyboardScopeId ?? ""}
                       onChange={(event) =>
-                        void openStoryboardEpisode(
-                          Number(event.target.value),
-                        )
+                        void openStoryboardVersion(event.target.value)
                       }
                     >
-                      {(storyboardEpisodeNumbers.length
-                        ? storyboardEpisodeNumbers
-                        : [storyboardEpisode]
-                      ).map((episodeNumber) => (
-                        <option value={episodeNumber} key={episodeNumber}>
-                          {formatEpisode(episodeNumber)}
+                      {storyboardVersionOptions.map((scope) => (
+                        <option value={scope.id} key={scope.id}>
+                          {storyboardVersionLabel(scope)}
                         </option>
                       ))}
                     </select>
@@ -3055,117 +4670,13 @@ export default function Home() {
                   </label>
                   <button
                     className="secondary-button"
-                    onClick={() => setShowStoryboardImport(true)}
+                    onClick={() => {
+                      setStoryboardImportStatus(null);
+                      setShowStoryboardImport(true);
+                    }}
                   >
-                    <FileSpreadsheet size={16} /> 导入/更新本集
+                    <FileSpreadsheet size={16} /> 替换当前拆镜
                   </button>
-                  {!episodeUsesCharacterStaging && <button
-                    className="primary-button"
-                    disabled={
-                      !visibleStoryboardShots.length ||
-                      !storyboardLineageReady ||
-                      busy === "storyboard-prepare" ||
-                      Boolean(storyboardProgress.activeShot)
-                    }
-                    onClick={() => void prepareStoryboards()}
-                  >
-                    {storyboardProgress.activeShot ? (
-                      <LoaderCircle className="spin" size={16} />
-                    ) : (
-                      <Sparkles size={16} />
-                    )}
-                    {busy === "storyboard-prepare"
-                      ? "正在启动…"
-                      : storyboardProgress.activeShot
-                        ? `生成中 ${storyboardProgress.finished}/${storyboardProgress.total}`
-                      : storyboardProgress.queued
-                        ? "重新打开 Codex 任务"
-                      : `生成${episodeVisualReferenceLabel}`}
-                  </button>}
-                  {!episodeUsesCharacterStaging && <button
-                    className="secondary-button grsai-button"
-                    disabled={
-                      !visibleStoryboardShots.length ||
-                      !storyboardLineageReady ||
-                      busy === "storyboard-grsai" ||
-                      Boolean(storyboardProgress.activeShot)
-                    }
-                    onClick={() => void generateStoryboardsWithGrsai()}
-                  >
-                    {busy === "storyboard-grsai" ? (
-                      <LoaderCircle className="spin" size={16} />
-                    ) : (
-                      <Sparkles size={16} />
-                    )}
-                    {busy === "storyboard-grsai"
-                      ? "GRS 正在启动…"
-                      : `GRS AI 生成${episodeVisualReferenceLabel}`}
-                  </button>}
-                  {!episodeUsesCharacterStaging && <button
-                    className="secondary-button cyber-button"
-                    disabled={
-                      !visibleStoryboardShots.length ||
-                      !storyboardLineageReady ||
-                      busy === "storyboard-cyber" ||
-                      Boolean(storyboardProgress.activeShot)
-                    }
-                    onClick={() => void generateStoryboardsWithCyber()}
-                  >
-                    {busy === "storyboard-cyber" ? (
-                      <LoaderCircle className="spin" size={16} />
-                    ) : (
-                      <Sparkles size={16} />
-                    )}
-                    {busy === "storyboard-cyber"
-                      ? "Cyber 正在启动…"
-                      : `Cyber 2K 生成${episodeVisualReferenceLabel}`}
-                  </button>}
-                  {storyboardProgress.failed > 0 && (
-                    <>
-                      <button
-                        className="secondary-button"
-                        disabled={busy === "storyboard-prepare"}
-                        onClick={() =>
-                          void prepareStoryboards(
-                            visibleStoryboardShots
-                              .filter((shot) => shot.status === "failed")
-                              .map((shot) => shot.id),
-                          )
-                        }
-                      >
-                        <RefreshCw size={16} />
-                        Codex 重试（{storyboardProgress.failed}）
-                      </button>
-                      <button
-                        className="secondary-button grsai-button"
-                        disabled={busy === "storyboard-grsai"}
-                        onClick={() =>
-                          void generateStoryboardsWithGrsai(
-                            visibleStoryboardShots
-                              .filter((shot) => shot.status === "failed")
-                              .map((shot) => shot.id),
-                          )
-                        }
-                      >
-                        <Sparkles size={16} />
-                        GRS 备用（{storyboardProgress.failed}）
-                      </button>
-                      <button
-                        className="secondary-button cyber-button"
-                        disabled={busy === "storyboard-cyber"}
-                        onClick={() =>
-                          void generateStoryboardsWithCyber(
-                            visibleStoryboardShots
-                              .filter((shot) => shot.status === "failed")
-                              .map((shot) => shot.id),
-                          )
-                        }
-                      >
-                        <Sparkles size={16} />
-                        Cyber 备用（{storyboardProgress.failed}）
-                      </button>
-                    </>
-                  )}
                   {(storyboardProgress.queued > 0 ||
                     storyboardProgress.activeShot) && (
                     <button
@@ -3180,12 +4691,12 @@ export default function Home() {
                 </div>
               </div>
 
-              {selectedProjectUsesOverseasWorkflow && <section id="project-asset-library" className="development-asset-panel" aria-label="中文开发稿资产预生产">
+              {showLegacyProductionAssetPanel && selectedProjectUsesOverseasWorkflow && <section id="project-asset-library" className="development-asset-panel" aria-label="中文开发稿资产预生产">
                 <div className="development-asset-head">
                   <div>
-                    <p className="eyebrow">海外剧本 · 资产先行</p>
-                    <strong>中文开发稿项目级资产库</strong>
-                    <small>无需先有 Storyboard：先做人设、职业群像、场景与道具；英文执行稿到齐后再拆镜。</small>
+                    <p className="eyebrow">全文抽取 · 资产库第一页</p>
+                    <strong>全剧项目资产库</strong>
+                    <small>第一屏先确认全剧人物、场景、道具、工种群像的数量与名称；然后生产主角头像母版和多套场景服装。</small>
                   </div>
                   <span className={projectAssetPlan?.status === "asset_library_ready" ? "asset-ready" : "asset-blocked"}>
                     {projectAssetPlan?.status === "asset_library_ready" ? "资产库就绪" : projectAssetPlan ? "已有定义 · 图片待生成" : "尚未建立计划"}
@@ -3232,38 +4743,63 @@ export default function Home() {
                       <span>{projectAssetDefinitions.filter((item) => item.kind === "character_ensemble").length} 组同工种群像</span>
                     </div>
                     <div className="project-asset-name-groups">
-                      {(["character_individual", "character_ensemble", "scene", "prop"] as const).map((kind) => {
+                      {(["character_individual", "character_ensemble", "crowd", "scene", "prop"] as const).map((kind) => {
                         const items = projectAssetDefinitions.filter((item) => item.kind === kind);
-                        if (!items.length) return null;
-                        const label = kind === "character_individual" ? "单人人设" : kind === "character_ensemble" ? "同工种群像" : kind === "scene" ? "场景" : "道具";
-                        return <div key={kind}><strong>{label} · {items.length}</strong><p>{items.map((item) => item.canonicalName).join("、")}</p></div>;
+                        const label = kind === "character_individual" ? "全剧具名人物" : kind === "character_ensemble" ? "工种/身份群像" : kind === "crowd" ? "普通群众" : kind === "scene" ? "全剧场景" : "全剧道具";
+                        return <div key={kind}><strong>{label} · {items.length}</strong><p>{items.length ? items.map((item) => item.canonicalName).join("、") : "本轮全文未提取到此类资产"}</p></div>;
                       })}
                     </div>
                   </>
                 )}
+                {projectAssetPlan && <PrincipalCharacterAssetStudio
+                  definitions={projectAssetDefinitions}
+                  variants={projectAssetVariants}
+                  occurrences={projectAssetOccurrences}
+                  busy={busy}
+                  onGenerate={generateDevelopmentAssets}
+                  onUploadReference={uploadProjectAssetReference}
+                  onUploadImage={uploadProjectAssetVariantImage}
+                  onReveal={revealProjectAssetVariant}
+                  onOpenWardrobeFolder={revealWardrobeFolder}
+                />}
                 {projectAssetPlan && (
                   <div className="project-asset-production-groups">
                     {(["character_individual", "character_ensemble", "crowd", "scene", "prop"] as const).map((kind) => {
-                      const definitions = projectAssetDefinitions.filter((item) => item.kind === kind);
+                      const definitions = projectAssetDefinitions.filter((item) => item.kind === kind &&
+                        !(kind === "character_individual" && projectAssetDefinitionIsPrincipal(item, projectAssetOccurrences)));
                       const variants = projectAssetVariants.filter((variant) => definitions.some((item) => item.id === variant.assetId));
                       if (!variants.length) return null;
-                      const kindLabel = kind === "character_individual" ? "单人人设" : kind === "character_ensemble" ? "同工种群像" : kind === "crowd" ? "群众" : kind === "scene" ? "场景" : "道具";
-                      return <details key={kind} open className="project-asset-production-section">
+                      const kindLabel = kind === "character_individual" ? "其他具名人物" : kind === "character_ensemble" ? "工种/身份群像" : kind === "crowd" ? "普通群众" : kind === "scene" ? "场景" : "道具";
+                      return <details key={kind} open={kind === "character_individual"} className="project-asset-production-section">
                         <summary><span>{kindLabel}</span><small>{variants.length} 个可生产槽</small></summary>
                         <div className="project-asset-slot-grid">
                           {variants.map((variant) => {
                             const definition = definitions.find((item) => item.id === variant.assetId)!;
                             const occurrences = projectAssetOccurrences.filter((item) => item.variantId === variant.id);
                             const episodes = [...new Set(occurrences.map((item) => item.episodeNumber))].sort((left, right) => left - right);
-                            const requiresIdentityReference = ["Chloey", "Mika"].includes(definition.canonicalName) && /^(?:A18|A28)-L001$/.test(variant.variantCode);
+                            const identityVariants = projectAssetVariants.filter((candidate) => candidate.assetId === variant.assetId && candidate.variantType === "identity");
+                            const identity = variant.variantType === "look" ? matchingIdentityVariant(variant, identityVariants) : null;
+                            const requiresIdentityReference = variant.variantType === "identity";
                             const generationBusy = busy === `development-asset-generate-${variant.id}`;
                             const uploadBusy = busy === `project-asset-upload-${variant.id}`;
                             const referenceBusy = busy === `project-asset-reference-${variant.id}`;
-                            const generationBlocked = requiresIdentityReference && !variant.referencePath;
-                            return <article key={variant.id} className={`project-asset-slot status-${variant.status}`}>
+                            const generationBlocked = variant.variantType === "look" && !identity?.referencePath && !identity?.imagePath;
+                            return <article key={variant.id} id={`project-asset-${variant.id}`} className={`project-asset-slot status-${variant.status}`}>
                               <div className="project-asset-slot-preview">
                                 {variant.status === "ready" && variant.sourceSlotId
-                                  ? <img src={`${API}/api/storyboard-assets/${variant.sourceSlotId}/file?v=${variant.checksum ?? variant.updatedAt}`} alt={`${definition.canonicalName} ${variant.label}`} />
+                                  ? <>
+                                    <img src={`${API}/api/storyboard-assets/${variant.sourceSlotId}/file?v=${variant.checksum ?? variant.updatedAt}`} alt={`${definition.canonicalName} ${variant.label}`} />
+                                    <button
+                                      type="button"
+                                      className="asset-folder-button"
+                                      title={`在 Finder 中显示“${definition.canonicalName} · ${variant.label}”`}
+                                      aria-label={`打开${definition.canonicalName}${variant.label}所在文件夹`}
+                                      disabled={busy === `reveal-project-asset-${variant.id}`}
+                                      onClick={() => void revealProjectAssetVariant(variant, definition.canonicalName)}
+                                    >
+                                      <FolderOpen size={14} />
+                                    </button>
+                                  </>
                                   : <div><ImagePlus size={23} /><span>等待资产图</span></div>}
                               </div>
                               <div className="project-asset-slot-body">
@@ -3274,9 +4810,9 @@ export default function Home() {
                                 <p>{variant.description}</p>
                                 {definition.groupProfile && <small className="project-asset-profile">{definition.groupProfile.memberCount} 人 · {definition.groupProfile.sharedPalette.join(" / ")} · 同色系微差异、不同脸型发型体型</small>}
                                 <small className="project-asset-occurrence">{episodes.length ? `使用：EP${episodes.map((episode) => String(episode).padStart(2, "0")).join("、EP")}` : "尚未绑定集数"}</small>
-                                {requiresIdentityReference && <label className={`asset-slot-reference ${variant.referencePath ? "reference-ready" : "reference-needed"}`}>
+                                {requiresIdentityReference && <label className={`asset-slot-reference ${variant.referencePath || variant.imagePath ? "reference-ready" : "reference-needed"}`}>
                                   {referenceBusy ? <LoaderCircle className="spin" size={13} /> : <ShieldCheck size={13} />}
-                                  {variant.referencePath ? "更换身份参考" : "上传身份参考"}
+                                  {variant.referencePath ? "更换头像参考" : "上传头像参考"}
                                   <input type="file" accept="image/*" disabled={referenceBusy} onChange={(event) => {
                                     const file = event.target.files?.[0];
                                     if (file) void uploadProjectAssetReference(variant.id, file);
@@ -3284,15 +4820,15 @@ export default function Home() {
                                   }} />
                                 </label>}
                                 <div className="project-asset-slot-actions">
-                                  <label className={`secondary-button ${uploadBusy || !variant.sourceSlotId ? "disabled" : ""}`}>
+                                  <label className={`secondary-button ${uploadBusy ? "disabled" : ""}`}>
                                     {uploadBusy ? <LoaderCircle className="spin" size={13} /> : <Upload size={13} />} 单独上传
-                                    <input type="file" accept="image/*" disabled={uploadBusy || !variant.sourceSlotId} onChange={(event) => {
+                                    <input type="file" accept="image/*" disabled={uploadBusy} onChange={(event) => {
                                       const file = event.target.files?.[0];
                                       if (file) void uploadProjectAssetVariantImage(variant, file);
                                       event.target.value = "";
                                     }} />
                                   </label>
-                                  <button type="button" className="primary-button" title={generationBlocked ? "先上传该年龄阶段身份参考图" : undefined} disabled={generationBusy || variant.status === "generating" || generationBlocked || !variant.sourceSlotId} onClick={() => void generateDevelopmentAssets([variant.id])}>
+                                  <button type="button" className="primary-button" title={generationBlocked ? "先生成或上传该年龄阶段的头像母版" : undefined} disabled={generationBusy || variant.status === "generating" || generationBlocked || !variant.sourceSlotId} onClick={() => void generateDevelopmentAssets([variant.id])}>
                                     {generationBusy || variant.status === "generating" ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
                                     {variant.status === "ready" || variant.status === "validation_failed" ? "单独重生成" : "单独生成"}
                                   </button>
@@ -3309,7 +4845,7 @@ export default function Home() {
 
               {visibleStoryboardShots.length ? (
                 <>
-                  {storyboardLineageBlocked || storyboardLineageMixed ? (
+                  {(storyboardLineageBlocked || storyboardLineageMixed) && (
                     <div className="writing-blocker storyboard-lineage-banner">
                       <AlertTriangle size={17} />
                       <div>
@@ -3322,35 +4858,11 @@ export default function Home() {
                         </p>
                       </div>
                     </div>
-                  ) : (
-                    <div className="storyboard-rule storyboard-lineage-banner">
-                      <strong>来源：</strong>{" "}
-                      {visibleStoryboardLineage?.lineageStatus === "verified"
-                        ? `批准剧本 v${visibleStoryboardLineage.sourceArtifactVersion} · ${visibleStoryboardLineage.sourceScriptSha256?.slice(0, 12)} → 拆镜 v${visibleStoryboardLineage.breakdownArtifactVersion} · ${visibleStoryboardLineage.breakdownArtifactChecksum?.slice(0, 12)}`
-                        : "手动导入模式（当前项目没有批准剧本，来源不由写作工作流校验）"}
-                    </div>
                   )}
-                  <div className="storyboard-rule">
-                    <strong>输出规则：</strong>
-                    {episodeUsesCharacterStaging
-                      ? " 每段 30 秒 shot 生成一张 16:9 单幅广角人物站位图；所有出场角色完整入画，头顶只标准确姓名，不生成八宫格。"
-                      : " 每段 15 秒 shot 生成一张 9:8 的 4×2 八宫格；完整写实彩色铅笔绘画，可见笔触、叠色与纸张纹理。"}
-                    <strong> 参考图优先级：</strong>
-                    Codex 单次最多 5 张，超出时优先人物和场景并省略道具；
-                    GRS AI 与 Cyber 2K 不套用本地 5 张上限，会提交当前 shot
-                    的全部有效参考图。
-                    <strong> 同场景连场：</strong>
-                    {episodeUsesCharacterStaging
-                      ? " 按 shot 顺序保持场景几何、人物方向、持物、服装状态、轴线与光线一致；当前 shot 的【人物位置】决定本张站位。"
-                      : " 按 shot 顺序生成，上一张第 8 格锁定下一张第 1 格的人物站位、动作接点、道具归属、场景轴线与光线。"}
-                  </div>
                   <div className="video-delivery-bar">
                     <div>
-                      <strong>{episodeVisualReferenceLabel}完成后生成视频</strong>
-                      <small>
-                        整集发送会为每个 Shot 自动绑定{episodeVisualReferenceLabel}、人物、场景和道具；
-                        每条审核通过后才会提交。
-                      </small>
+                      <strong>生成视频</strong>
+                      <small>已完成 {generatedStoryboardShots.length}/{visibleStoryboardShots.length} Shot</small>
                     </div>
                     <div className="video-delivery-actions">
                       <label className="xiaoyunque-account-picker">
@@ -3443,7 +4955,9 @@ export default function Home() {
                         <span>
                           {storyboardProgress.isRunning
                             ? `${episodeVisualReferenceLabel}正在生成`
-                            : storyboardProgress.finished ===
+                            : storyboardProgress.failed > 0
+                              ? `${storyboardProgress.failed} 个生成失败`
+                            : storyboardProgress.completed ===
                                 storyboardProgress.total
                               ? "本集生成已结束"
                               : `${episodeVisualReferenceLabel}生成进度`}
@@ -3464,15 +4978,9 @@ export default function Home() {
                             storyboardProgress.activeShot.shotNumber,
                           )}
                           ·{" "}
-                          {storyboardProgress.activeShot.generationProvider ===
-                          "grsai"
+                          {storyboardProgress.activeShot.generationProvider === "grsai"
                             ? `GRS AI 生成 ${storyboardProgress.activeShot.generationProgress}%`
-                            : storyboardProgress.activeShot
-                                  .generationProvider === "cyber"
-                              ? `Cyber 2K 生成 ${storyboardProgress.activeShot.generationProgress}%`
-                            : storyboardStatusMeta[
-                                storyboardProgress.activeShot.status
-                              ]}
+                            : storyboardStatusMeta[storyboardProgress.activeShot.status]}
                         </p>
                       ) : (
                         <p>
@@ -3632,29 +5140,6 @@ export default function Home() {
                             ? `GRS 生成中（${generatingGrsaiAssetSlots.length}）`
                             : "本集已补齐"}
                       </button>
-                      <button
-                        type="button"
-                        className="asset-fill-cyber-button"
-                        disabled={
-                          !generatableStoryboardSlots.length ||
-                          busy === "cyber-assets"
-                        }
-                        onClick={() =>
-                          void generateMissingAssets(undefined, "cyber")
-                        }
-                      >
-                        {busy === "cyber-assets" ||
-                        generatingCyberAssetSlots.length ? (
-                          <LoaderCircle className="spin" size={13} />
-                        ) : (
-                          <Sparkles size={13} />
-                        )}
-                        {generatableStoryboardSlots.length
-                          ? `一键 Cyber 2K（${generatableStoryboardSlots.length}）`
-                          : generatingCyberAssetSlots.length
-                            ? `Cyber 生成中（${generatingCyberAssetSlots.length}）`
-                            : "Cyber 已补齐"}
-                      </button>
                     </div>
                   </div>
                   <div className="asset-slot-grid">
@@ -3682,26 +5167,20 @@ export default function Home() {
                               )}
                               <span>
                                 {slot.state === "generating"
-                                  ? slot.generationProvider === "grsai"
+                                  ? slot.inheritedFromEpisode
+                                    ? `等待 ${formatEpisode(slot.inheritedFromEpisode)} 成图`
+                                    : slot.generationProvider === "grsai"
                                     ? `GRS AI 生成中 ${slot.generationProgress}%`
-                                    : slot.generationProvider === "cyber"
-                                      ? "Cyber 2K 生成中"
                                     : "Codex 生成中"
                                   : slot.state === "generation_failed"
-                                    ? slot.generationError?.startsWith(
-                                        "Cyber 网络连接失败：",
-                                      )
-                                      ? "Cyber 回传状态不确定"
-                                      : "上次生成失败"
+                                    ? "上次生成失败"
                                     : "保留空框"}
                               </span>
                               <small>
                                 {slot.state === "generating"
-                                  ? "完成后自动回填"
-                                  : slot.generationError?.startsWith(
-                                      "Cyber 网络连接失败：",
-                                    )
-                                    ? "先核对使用日志，避免重复扣费"
+                                  ? slot.inheritedFromEpisode
+                                    ? "前序集完成后自动回填，不会重复提交"
+                                    : "完成后自动回填"
                                   : slot.kind === "prop"
                                   ? "将生成 16:9 灰底三视图"
                                   : slot.kind === "scene"
@@ -3726,6 +5205,26 @@ export default function Home() {
                               <FolderOpen size={14} />
                             </button>
                           )}
+                          {slot.kind === "character" && (() => {
+                            const currentVariantId = slot.boundProjectAssetVariantId ?? slot.projectAssetVariantId;
+                            const definition = projectAssetDefinitionForStoryboardSlot(slot);
+                            const hasOtherWardrobeCards = Boolean(definition) && projectAssetVariants.some((variant) =>
+                              variant.assetId === definition!.id &&
+                              variant.variantType === "look" &&
+                              variant.status === "ready" &&
+                              Boolean(variant.imagePath) &&
+                              variant.id !== currentVariantId,
+                            );
+                            return hasOtherWardrobeCards ? <button
+                              type="button"
+                              className={`asset-wardrobe-button ${slot.imagePath ? "beside-folder" : ""}`}
+                              title={`从资产库选择“${slot.entityName}”的其他服装卡`}
+                              aria-label={`为${slot.entityName}手动选择服装卡`}
+                              onClick={() => setWardrobePickerSlotId(slot.id)}
+                            >
+                              <UserRound size={13} />
+                            </button> : null;
+                          })()}
                         </div>
                         <div className="asset-copy">
                           <span>{storyboardKindName[slot.kind]}</span>
@@ -3747,13 +5246,14 @@ export default function Home() {
                                 ? reverseSceneNeedsFront(slot)
                                   ? "反面机位 · 请先完成同名正面场景图"
                                   : "反面机位 · 强制使用正面图作唯一参考"
-                                : "正面机位 · 反面另设一张资产"}
+                                : "正面机位 · 完成后自动接续生成反面"}
                             </small>
                           )}
                           <small>
-                            {slot.state === "inherited" &&
-                            slot.inheritedFromEpisode
-                              ? `自动沿用 ${formatEpisode(slot.inheritedFromEpisode)} · 可重新上传`
+                            {slot.inheritedFromEpisode && slot.state === "generating"
+                              ? `已预占 ${formatEpisode(slot.inheritedFromEpisode)} 的生成任务 · 可手动上传覆盖`
+                              : slot.state === "inherited" && slot.inheritedFromEpisode
+                                ? `自动沿用 ${formatEpisode(slot.inheritedFromEpisode)} · 可重新上传`
                               : slot.imagePath
                               ? slot.imagePath.split(/[\\/]/).at(-1)
                               : "尚未提供参考图"}
@@ -3868,7 +5368,6 @@ export default function Home() {
                                 disabled={
                                   busy === `codex-asset-${slot.id}` ||
                                   busy === `grsai-asset-${slot.id}` ||
-                                  busy === `cyber-asset-${slot.id}` ||
                                   reverseSceneNeedsFront(slot)
                                 }
                                 onClick={() =>
@@ -3883,7 +5382,6 @@ export default function Home() {
                                 disabled={
                                   busy === `codex-asset-${slot.id}` ||
                                   busy === `grsai-asset-${slot.id}` ||
-                                  busy === `cyber-asset-${slot.id}` ||
                                   reverseSceneNeedsFront(slot)
                                 }
                                 onClick={() =>
@@ -3894,24 +5392,6 @@ export default function Home() {
                                 }
                               >
                                 GRS生成
-                              </button>
-                              <button
-                                type="button"
-                                className="cyber-mini-generate"
-                                disabled={
-                                  busy === `codex-asset-${slot.id}` ||
-                                  busy === `grsai-asset-${slot.id}` ||
-                                  busy === `cyber-asset-${slot.id}` ||
-                                  reverseSceneNeedsFront(slot)
-                                }
-                                onClick={() =>
-                                  void generateMissingAssets(
-                                    [slot.id],
-                                    "cyber",
-                                  )
-                                }
-                              >
-                                Cyber 2K
                               </button>
                             </>
                           )}
@@ -3940,30 +5420,99 @@ export default function Home() {
                       ))}
                     </div>
                   )}
-                  {episodeUsesCharacterStaging && (
-                    <section className="manual-storyboard-chooser" aria-label="手动选择视觉参考类型">
+                  <section className="manual-storyboard-chooser episode-storyboard-workflow" aria-label="八宫格、角色站位图与线稿故事板">
                       <div>
-                        <p className="eyebrow">资产完成后手动选择</p>
-                        <h3>角色站位图 · 白膜故事板 · 线稿故事板</h3>
-                        <small>三种视觉参考已退出自动化。先补齐本集资产，再由你选择本次要生成的类型；三种成果分别保存，不会互相覆盖。</small>
+                        <p className="eyebrow">视觉参考</p>
+                        <h3>选择生成方式</h3>
                       </div>
-                      <div className="manual-storyboard-options">
-                        {manualStoryboardOptions.map(({ kind, label, description }) => (
-                          <button
-                            key={kind}
-                            type="button"
-                            className={`manual-storyboard-option option-${kind}`}
-                            disabled={!storyboardAssetsReady || !storyboardLineageReady || Boolean(storyboardProgress.activeShot) || busy === `storyboard-choice-${kind}`}
-                            onClick={() => void chooseManualStoryboard(kind)}
-                          >
-                            {busy === `storyboard-choice-${kind}` ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}
-                            <span><strong>{label}</strong><small>{description}</small></span>
-                          </button>
-                        ))}
+                      <div className="episode-storyboard-actions">
+                        <button
+                          type="button"
+                          className="manual-storyboard-option option-eight_panel"
+                          disabled={!storyboardAssetsReady || !storyboardLineageReady || Boolean(storyboardProgress.activeShot) || busy === "storyboard-choice-eight_panel"}
+                          onClick={() => void chooseManualStoryboard("eight_panel")}
+                        >
+                          {busy === "storyboard-choice-eight_panel" ? <LoaderCircle className="spin" size={17} /> : <Layers3 size={17} />}
+                          <span><strong>八宫格分镜图</strong><small>{visibleStoryboardShots.length} Shot · 每段一张 4×2</small></span>
+                        </button>
+                        <button
+                          type="button"
+                          className="manual-storyboard-option option-character_staging"
+                          disabled={!storyboardAssetsReady || !storyboardLineageReady || Boolean(storyboardProgress.activeShot) || busy === "ensemble-detect"}
+                          onClick={() => void detectEnsembleBlocking()}
+                        >
+                          {busy === "ensemble-detect" ? <LoaderCircle className="spin" size={17} /> : <Users size={17} />}
+                          <span><strong>群像站位保持</strong><small>同一 Shot 的同一物理场景·3人起自动触发</small></span>
+                        </button>
+                        <button
+                          type="button"
+                          className="manual-storyboard-option option-line_art"
+                          disabled={!storyboardAssetsReady || !storyboardLineageReady || Boolean(storyboardProgress.activeShot) || busy === "storyboard-choice-line_art"}
+                          onClick={() => void chooseManualStoryboard("line_art")}
+                        >
+                          {busy === "storyboard-choice-line_art" ? <LoaderCircle className="spin" size={17} /> : <PenLine size={17} />}
+                          <span><strong>线稿故事板</strong><small>{visibleStoryboardShots.length} Shot · 每段一张九格</small></span>
+                        </button>
                       </div>
-                      {!storyboardAssetsReady && <p className="manual-storyboard-blocker"><AlertTriangle size={14} /> 资产尚未全部完成，三种故事板暂不可生成。</p>}
+                      {visibleEnsembleBlockingUnits.length > 0 && <div className="ensemble-blocking-grid" aria-label="群像站位保持场景卡">
+                        <div className="ensemble-episode-action"><button type="button" className="primary-button" disabled={busy !== null} onClick={() => void runEpisodeEnsembleOneClick()}>{busy === "ensemble-run-episode" ? <LoaderCircle className="spin" size={15} /> : <Users size={15} />}一键生成本集全部群像参考图</button><small>Codex 后台最多并行两场，不占用浏览器；完成后自动回流标注俯视图和无字群像剧照。</small></div>
+                        {visibleEnsembleBlockingUnits.map((unit) => <article className={`ensemble-blocking-card status-${unit.status}`} key={unit.id}>
+                          <div className="ensemble-blocking-head"><div><strong>{formatShot(unit.shotNumber)} · {unit.sceneName}</strong><small>{unit.triggerCastCount} 个人物/动物同场·{unit.timeRange || "当前场景"}</small></div><span>{({ required: "待生成参考图", blueprint_ready: "站位规划已就绪", generating: "Codex 自动生成中", exported: "双图已回流", analyzed: "自动分析中", approved: "已批准", stale: "上游已变更" } as const)[unit.status]}</span></div>
+                          <p>{unit.characterNames.map((name) => `${unit.characterCodes[name] ?? "C?"} ${name}`).join("、")}</p>
+                          {unit.manifest && <div className="ensemble-blocking-source">
+                            <small><strong>站位拆镜依据：</strong>{unit.manifest.sourceTimeRange ?? "shot首帧"} · {(unit.manifest.sourceSections ?? []).map((item) => `【${item.module}】`).join("+") || "旧版清单"}</small>
+                            {(unit.manifest.warnings ?? []).map((warning) => <p className="ensemble-error" key={warning}>{warning}</p>)}
+                            <details><summary>查看拆镜关联证据</summary>{(unit.manifest.sourceSections ?? []).map((item, index) => <p key={`${item.module}-${item.timeRange ?? index}`}><strong>{item.timeRange ? `${item.timeRange} ` : ""}【{item.module}】</strong>{item.excerpt}</p>)}</details>
+                          </div>}
+                          <div className="ensemble-blocking-previews">
+                            {unit.packages.flatMap((item) => item.artifacts.filter((artifact) => artifact.role === "annotated_topdown" || artifact.role === "cinematic_still").map((artifact) => <a key={`${item.id}-${artifact.role}`} href={`${API}/api/ensemble-blocking/${unit.id}/file?kind=${artifact.role === "annotated_topdown" ? "annotated" : "cinematic"}&packageId=${item.id}`} target="_blank" rel="noreferrer"><img src={`${API}/api/ensemble-blocking/${unit.id}/file?kind=${artifact.role === "annotated_topdown" ? "annotated" : "cinematic"}&packageId=${item.id}`} alt={`${unit.sceneName}${artifact.role === "annotated_topdown" ? "俯视标注图" : "无字电影群像全景"}`} /></a>))}
+                          </div>
+                          {unit.automationRun && <div className="ensemble-run-state"><strong>{unit.automationRun.stage}</strong><span>{unit.automationRun.progress}%</span>{unit.automationRun.error && <p className="ensemble-error">{unit.automationRun.error}</p>}</div>}
+                          {unit.analysis && <details><summary>空间关系报告</summary><p>{unit.analysis.globalStructure}</p>{unit.analysis.validationErrors.map((error) => <p className="ensemble-error" key={error}>{error}</p>)}</details>}
+                          <div className="ensemble-blocking-actions">
+                            <button type="button" disabled={busy !== null || unit.automationRun?.status === "running" || unit.automationRun?.status === "queued"} onClick={() => void runEnsembleOneClick(unit.id)}>一键生成场景图标记站位</button>
+                            {unit.automationRun && (unit.automationRun.status === "needs_login" || unit.automationRun.status === "failed") && <button type="button" disabled={busy !== null} onClick={() => void resumeEnsembleRun(unit.id)}>从保留阶段恢复</button>}
+                          </div>
+                        </article>)}
+                      </div>}
+                      {visibleStoryboardShots.some(
+                        (shot) =>
+                          shot.referenceKind === "character_staging" ||
+                          shot.referenceDeliveries.some(
+                            (delivery) => delivery.kind === "character_staging",
+                          ),
+                      ) && <div className="episode-scene-plan" aria-label="本集角色站位图场景清单">
+                        {episodeSceneGroups.map((scene, index) => {
+                          const delivery = scene.representativeShot.referenceDeliveries.find(
+                            (item) => item.kind === "character_staging",
+                          );
+                          const frames = delivery?.stagingFrames?.length
+                            ? delivery.stagingFrames
+                            : scene.representativeShot.referenceKind === "character_staging"
+                              ? scene.representativeShot.stagingFrames
+                              : [];
+                          const frame = frames.find((item) => item.sceneName.includes(scene.name) || scene.name.includes(item.sceneName))
+                            ?? frames[0];
+                          return <article key={scene.key}>
+                            <span>{String(index + 1).padStart(2, "0")}</span>
+                            <div>
+                              <strong>{scene.name}</strong>
+                              <small>覆盖 SH{scene.shotNumbers.map((number) => String(number).padStart(2, "0")).join(" / SH")} · {scene.characterNames.length} 个角色/动物</small>
+                            </div>
+                            {frame?.outputPath ? <button
+                              type="button"
+                              className="storyboard-result-preview"
+                              title={`${scene.name} · 在 Finder 中显示图片`}
+                              onClick={() => void revealStoryboardShot(scene.representativeShot, frame.sceneIndex, "character_staging")}
+                            >
+                              <img src={`${API}/api/storyboard-shots/${scene.representativeShot.id}/file${storyboardDeliveryQuery("character_staging", frame.sceneIndex)}`} alt={`${scene.name}角色站位图`} />
+                              <span className="storyboard-folder-indicator"><FolderOpen size={13} /></span>
+                            </button> : <em>待制作 · 1 张</em>}
+                          </article>;
+                        })}
+                      </div>}
+                      {!storyboardAssetsReady && <p className="manual-storyboard-blocker"><AlertTriangle size={14} /> 资产未齐，视觉参考暂不可生成。</p>}
                     </section>
-                  )}
                   <div className="shot-board-list">
                     {visibleStoryboardShots.map((shot) => (
                       <article className={`shot-board-item ${shot.breakdownMode === "30s" ? "has-delivery-stack" : ""}`} key={shot.id}>
@@ -4039,7 +5588,7 @@ export default function Home() {
                                       </div>
                                     ) : (
                                       <div
-                                        className={`${option.kind === "line_art" ? "mini-line-art-grid" : option.kind === "white_model" ? "mini-white-model-grid" : "mini-staging-map"} ${isGenerating ? "is-generating" : ""}`}
+                                        className={`mini-line-art-grid ${isGenerating ? "is-generating" : ""}`}
                                         aria-hidden="true"
                                       >
                                         {Array.from({ length: option.placeholderCount }, (_, index) => <span key={index} />)}
@@ -4048,11 +5597,15 @@ export default function Home() {
                                     <div className="storyboard-delivery-actions">
                                       <button
                                         type="button"
-                                        disabled={!storyboardAssetsReady || !storyboardLineageReady || Boolean(storyboardProgress.activeShot) || busy === `storyboard-choice-${option.kind}`}
+                                        disabled={!storyboardAssetsReady || !storyboardLineageReady || isGenerating || busy === `storyboard-choice-${option.kind}`}
                                         onClick={() => void chooseManualStoryboard(option.kind, [shot.id])}
                                       >
-                                        {busy === `storyboard-choice-${option.kind}` ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
-                                        {outputPath ? "重新生成" : `生成${option.shortLabel}`}
+                                        {busy === `storyboard-choice-${option.kind}` || isGenerating ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
+                                        {isGenerating
+                                          ? shot.status === "queued" ? "GRS 排队中" : "GRS 生成中"
+                                          : outputPath
+                                            ? option.kind === "line_art" ? "GRS 重新生成" : "重新生成"
+                                            : option.kind === "line_art" ? "GRS 生成线稿" : `生成${option.shortLabel}`}
                                       </button>
                                       <label>
                                         上传{option.shortLabel}
@@ -4100,7 +5653,7 @@ export default function Home() {
                           </div>
                         ) : (
                           <div
-                            className={`${shot.referenceKind === "line_art" ? "mini-line-art-grid" : shot.referenceKind === "white_model" ? "mini-white-model-grid" : shot.breakdownMode === "30s" ? "mini-staging-map" : "mini-eight-grid"} ${
+                            className={`${shot.referenceKind === "line_art" ? "mini-line-art-grid" : "mini-eight-grid"} ${
                               ["generating", "validating"].includes(
                                 shot.status,
                               )
@@ -4170,16 +5723,12 @@ export default function Home() {
                               {shot.generationError}
                             </small>
                           )}
-                          {["grsai", "cyber"].includes(
-                            shot.generationProvider ?? "",
-                          ) &&
+                          {shot.generationProvider === "grsai" &&
                             ["queued", "generating", "validating"].includes(
                               shot.status,
                             ) && (
                               <small className="shot-generation-provider">
-                                {shot.generationProvider === "cyber"
-                                  ? shot.generationLogPath ?? "Cyber · gpt-image-2-2k"
-                                  : "GRS AI · gpt-image-2"}{" "}
+                                GRS AI · gpt-image-2{" "}
                                 ·{" "}
                                 {shot.generationProgress}%
                               </small>
@@ -4187,15 +5736,13 @@ export default function Home() {
                         </div>
                         <div className="shot-board-controls">
                           <span className={`shot-state shot-${shot.status}`}>
-                            {["grsai", "cyber"].includes(
-                              shot.generationProvider ?? "",
-                            ) &&
+                            {shot.generationProvider === "grsai" &&
                             ["queued", "generating", "validating"].includes(
                               shot.status,
                             )
                               ? shot.status === "queued"
-                                ? `${shot.generationProvider === "cyber" ? "Cyber" : "GRS"} 排队中`
-                                : `${shot.generationProvider === "cyber" ? "Cyber" : "GRS"} ${shot.generationProgress}%`
+                                ? "GRS 排队中"
+                                : `GRS ${shot.generationProgress}%`
                               : storyboardStatusMeta[shot.status]}
                           </span>
                           <div className="shot-board-actions">
@@ -4214,13 +5761,13 @@ export default function Home() {
                                 />
                               </label>
                             )}
-                            {shot.status === "generated" && (
+                            {shot.status === "generated" && (shot.breakdownMode !== "30s" || shot.referenceKind === "line_art") && (
                               <>
                                 {(["jimeng", "xiaoyunque"] as const).map(
                                   (platform) => {
                                     const task =
                                       latestVideoTaskByShot.get(
-                                        `${shot.episodeNumber}:${shot.shotNumber}:${platform}:${
+                                        `${shot.scopeId}:${shot.episodeNumber}:${shot.shotNumber}:${platform}:${
                                           platform === "jimeng"
                                             ? jimengAccountId
                                             : resolvedXiaoyunqueAccountId
@@ -4298,16 +5845,6 @@ export default function Home() {
                                 >
                                   GRS备用
                                 </button>
-                                <button
-                                  type="button"
-                                  className="cyber-mini-button"
-                                  disabled={busy === "storyboard-cyber"}
-                                  onClick={() =>
-                                    void generateStoryboardsWithCyber([shot.id])
-                                  }
-                                >
-                                  Cyber备用
-                                </button>
                               </>
                             )}
                             {[
@@ -4320,11 +5857,9 @@ export default function Home() {
                                 type="button"
                                 className="storyboard-regenerate-button"
                                 title={`使用${
-                                  shot.generationProvider === "cyber"
-                                    ? " Cyber"
-                                    : shot.generationProvider === "grsai"
-                                      ? " GRS AI"
-                                      : " Codex"
+                                  shot.generationProvider === "grsai"
+                                    ? " GRS AI"
+                                    : " Codex"
                                 } 重新制作${shotVisualReferenceLabel(shot)}；完成后可重新发送到即梦或小云雀`}
                                 disabled={
                                   busy === `storyboard-regenerate-${shot.id}`
@@ -4361,17 +5896,20 @@ export default function Home() {
                   <Layers3 size={24} />
                   <strong>还没有导入分镜提示词</strong>
                   <p>
-                    导入 TXT 或 MD 后，系统会按每段 shot 提取人物、场景、道具，
-                    15秒建立八宫格任务；30秒只建立资产任务，资产完成后手动选择站位图、白膜或线稿。
+                    导入后先提取本集资产，再自由选择八宫格、角色站位或线稿。
                   </p>
                   <button
                     className="secondary-button"
-                    onClick={() => setShowStoryboardImport(true)}
+                    onClick={() => {
+                      setStoryboardImportStatus(null);
+                      setShowStoryboardImport(true);
+                    }}
                   >
                     导入分镜提示词
                   </button>
                 </div>
               )}
+
             </section>
 
             <section className="control-row">
@@ -4436,18 +5974,18 @@ export default function Home() {
               </div>
             </section>
 
-            <section className="queue-panel">
+            <section className="queue-panel" id="failure-task-list">
               <div className="queue-header">
                 <div>
                   <p className="eyebrow">生成异常</p>
-                  <h2>失败集数提醒</h2>
-                  <small>同一 Shot 连续生成失败 3 次后才会在这里提示</small>
+                  <h2>暂停任务</h2>
+                  <small>连续失败 ≥3 次</small>
                 </div>
                 <span className="failure-alert-summary">
                   {failureEpisodeAlerts.length} 集 · {failureEpisodeAlerts.reduce(
                     (total, episode) => total + episode.tasks.length,
                     0,
-                  )} 个 Shot
+                  )} 个任务
                 </span>
               </div>
 
@@ -4458,7 +5996,7 @@ export default function Home() {
                       <span><AlertTriangle size={17} /></span>
                       <div>
                         <strong>{formatEpisode(episode.episodeNumber)}</strong>
-                        <small>{episode.tasks.length} 个 Shot 连续生成失败 3 次</small>
+                        <small>{episode.tasks.length} 个暂停任务</small>
                       </div>
                     </div>
                     <div className="failure-shot-list">
@@ -4467,10 +6005,15 @@ export default function Home() {
                           <div className="failure-shot-copy">
                             <strong>{formatShot(task.shotNumber)}</strong>
                             <span>{task.prompt.split("\n")[0]}</span>
-                            <small>
-                              {platformName(task.assignedPlatform ?? task.platform)} ·
-                              连续失败 {task.retryCount} 次 · v{String(task.version).padStart(2, "0")}
-                            </small>
+                            <small>{(() => {
+                              const platform = task.assignedPlatform ?? task.platform;
+                              const account = platform === "jimeng"
+                                ? jimengAccountName(task.jimengAccountId, data.settings)
+                                : platform === "xiaoyunque"
+                                  ? xiaoyunqueAccountName(task.xiaoyunqueAccountId, data.settings)
+                                  : "自动分配";
+                              return `${platformName(platform)} · ${account} · 失败 ${task.retryCount} 次 · v${String(task.version).padStart(2, "0")}`;
+                            })()}</small>
                             {task.errorMessage && <p>{task.errorMessage}</p>}
                           </div>
                           <div className="failure-shot-actions">
@@ -4510,8 +6053,7 @@ export default function Home() {
                 {!failureEpisodeAlerts.length && (
                   <div className="failure-alert-empty">
                     <span><Check size={22} /></span>
-                    <strong>暂无连续失败 3 次的镜头</strong>
-                    <p>首次或第二次失败仍由系统自动处理，不会在这里打扰你。</p>
+                    <strong>没有暂停任务</strong>
                   </div>
                 )}
               </div>
@@ -4545,6 +6087,76 @@ export default function Home() {
         )}
       </section>
 
+      {wardrobePickerSlot && wardrobePickerDefinition && (
+        <div
+          className="modal-backdrop wardrobe-picker-backdrop"
+          role="presentation"
+          onMouseDown={() => busy ? undefined : setWardrobePickerSlotId(null)}
+        >
+          <section
+            className="modal wardrobe-picker-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="wardrobe-picker-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="modal-head">
+              <div>
+                <p className="eyebrow">资产库·服装卡</p>
+                <h2 id="wardrobe-picker-title">{wardrobePickerDefinition.canonicalName}·手动更换</h2>
+                <p>左右滑动查看其他服装；点击卡片后，仅替换当前本集参考框。</p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="关闭服装卡选择"
+                disabled={Boolean(busy)}
+                onClick={() => setWardrobePickerSlotId(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="wardrobe-card-rail" role="list" aria-label={`${wardrobePickerDefinition.canonicalName}服装卡`}>
+              {wardrobePickerVariants.map((variant) => {
+                const selected = variant.id === wardrobePickerCurrentVariantId;
+                const variantEpisodes = [...new Set(projectAssetOccurrences
+                  .filter((occurrence) => occurrence.variantId === variant.id)
+                  .map((occurrence) => occurrence.episodeNumber))]
+                  .sort((left, right) => left - right);
+                return <button
+                  type="button"
+                  role="listitem"
+                  key={variant.id}
+                  className={`wardrobe-choice-card ${selected ? "is-selected" : ""}`}
+                  aria-pressed={selected}
+                  disabled={Boolean(busy) || selected}
+                  onClick={() => void selectStoryboardWardrobeVariant(variant)}
+                >
+                  <span className="wardrobe-choice-image">
+                    <img
+                      src={`${API}/api/project-asset-variants/${variant.id}/file?v=${encodeURIComponent(variant.checksum ?? variant.updatedAt)}`}
+                      alt={`${wardrobePickerDefinition.canonicalName}·${variant.label}`}
+                    />
+                    {selected && <i><Check size={12} /></i>}
+                  </span>
+                  <strong>{variant.label}</strong>
+                  <small>{variantEpisodes.length ? variantEpisodes.map(formatEpisode).join("·") : "项目服装卡"}</small>
+                </button>;
+              })}
+            </div>
+            {!wardrobePickerVariants.length && (
+              <div className="wardrobe-picker-empty">
+                <UserRound size={22} />
+                <span>资产库里还没有已就绪的其他服装卡</span>
+              </div>
+            )}
+            <footer className="wardrobe-picker-foot">
+              <small>不会覆盖资产库原图，故事板与视频发送将读取新选中的卡片。</small>
+            </footer>
+          </section>
+        </div>
+      )}
+
       {showStoryboardImport && selectedProject && (
         <div
           className="modal-backdrop"
@@ -4576,22 +6188,39 @@ export default function Home() {
                 multiple
                 onChange={(event) => {
                   const files = Array.from(event.target.files ?? []);
-                  setStoryboardFiles(
-                    files.map((file, index) => {
+                  setStoryboardFiles((current) => {
+                    const existingKeys = new Set(
+                      current.map((item) =>
+                        `${item.file.name}:${item.file.size}:${item.file.lastModified}`,
+                      ),
+                    );
+                    const additions = files.filter(
+                      (file) => !existingKeys.has(
+                        `${file.name}:${file.size}:${file.lastModified}`,
+                      ),
+                    );
+                    const usedEpisodes = new Set(current.map((item) => item.episodeNumber));
+                    let nextEpisode = storyboardEpisode;
+                    const mapped = additions.map((file) => {
                       const match =
                         /(?:EP\s*0*(\d+)|第\s*0*(\d+)\s*集)/i.exec(
                           file.name,
                         );
                       const inferred = Number(match?.[1] ?? match?.[2]);
+                      while (usedEpisodes.has(nextEpisode)) nextEpisode += 1;
+                      const episodeNumber = Number.isInteger(inferred) && inferred > 0
+                        ? inferred
+                        : nextEpisode++;
+                      usedEpisodes.add(episodeNumber);
                       return {
                         file,
-                        episodeNumber:
-                          Number.isInteger(inferred) && inferred > 0
-                            ? inferred
-                            : storyboardEpisode + index,
+                        episodeNumber,
                       };
-                    }),
-                  );
+                    });
+                    return [...current, ...mapped];
+                  });
+                  setStoryboardImportStatus(null);
+                  event.currentTarget.value = "";
                 }}
               />
               <span>
@@ -4599,7 +6228,7 @@ export default function Home() {
               </span>
               <strong>
                 {storyboardFiles.length
-                  ? `已选择 ${storyboardFiles.length} 个文件，点击可重新选择`
+                  ? `已选择 ${storyboardFiles.length} 个文件，点击可继续添加`
                   : "选择一个或多个分镜提示词文件"}
               </strong>
               <small>支持多选 TXT、MD；选择后可分别指定集数</small>
@@ -4663,10 +6292,24 @@ export default function Home() {
             <div className="folder-preview">
               <Layers3 size={17} />
               <span>
-                <strong>固定输出规则</strong>
-                15 秒 shot 使用横向 9:8 的 4×2 八宫格；Seedance 2.5 30 秒 shot 在资产完成后手动选择角色站位图、白膜故事板或线稿故事板。
+                <strong>重置即原位替换</strong>
+                你填写的集数就是目标集数；上传后会替换该集当前拆镜并重新同步资料库，不再生成 v2、v3。只有明确补镜或加剧情时才另建版本。
               </span>
             </div>
+            {storyboardImportStatus && (
+              <div
+                className={`storyboard-import-status storyboard-import-status-${storyboardImportStatus.tone}`}
+                role="status"
+                aria-live="polite"
+              >
+                {storyboardImportStatus.tone === "working"
+                  ? <LoaderCircle className="spin" size={16} />
+                  : storyboardImportStatus.tone === "ok"
+                    ? <Check size={16} />
+                    : <AlertTriangle size={16} />}
+                <span>{storyboardImportStatus.text}</span>
+              </div>
+            )}
             <button
               className="primary-button full"
               disabled={
@@ -4674,9 +6317,9 @@ export default function Home() {
               }
             >
               {busy === "storyboard-import"
-                ? `正在上传 ${storyboardFiles.length} 个文件…`
+                ? `正在上传并校验 ${storyboardFiles.length} 个文件…`
                 : storyboardFiles.length
-                  ? `上传 ${storyboardFiles.length} 个文件并提取资产`
+                  ? `上传 ${storyboardFiles.length} 个文件并替换当前拆镜`
                   : "请先选择文件"}
             </button>
           </form>
@@ -4690,11 +6333,11 @@ export default function Home() {
               <div><p className="eyebrow">新建工作空间</p><h2>创建短剧项目</h2></div>
               <button type="button" className="icon-button" onClick={() => setShowProject(false)}><X size={17} /></button>
             </div>
-            <label>项目名称<input required value={projectDraft.name} onChange={(event) => setProjectDraft({ ...projectDraft, name: event.target.value })} placeholder="例如：荒岛求生" /></label>
+            <label>项目名称<input required value={projectDraft.name} onChange={(event) => setProjectDraft({ ...projectDraft, name: event.target.value })} placeholder="填写这个作品的名称" /></label>
             <label>
               项目根目录
               <div className="path-input">
-                <input required value={projectDraft.rootPath} onChange={(event) => setProjectDraft({ ...projectDraft, rootPath: event.target.value })} placeholder="/Volumes/Six/我的短剧" />
+                <input required value={projectDraft.rootPath} onChange={(event) => setProjectDraft({ ...projectDraft, rootPath: event.target.value })} placeholder="选择这个作品自己的独立文件夹" />
                 <button type="button" onClick={() => void chooseRoot()}><FolderOpen size={16} /> 选择</button>
               </div>
             </label>
@@ -4708,7 +6351,7 @@ export default function Home() {
             </label>
             <div className="folder-preview">
               <FolderOpen size={17} />
-              <span><strong>自动建立目录</strong>EP001/videos · assets · storyboards · logs · failures</span>
+              <span><strong>关联独立文件夹</strong>只登记项目身份，不复制内容、不创建分集任务</span>
             </div>
             <button className="primary-button full" disabled={busy === "project"}>{busy === "project" ? "创建中…" : "创建项目"}</button>
           </form>
@@ -4727,7 +6370,7 @@ export default function Home() {
               <label>镜头号<input name="shot" type="number" min="1" defaultValue={projectTasks.length + 1} required /></label>
               <label>目标平台<select name="platform" defaultValue="auto"><option value="auto">自动分配</option><option value="jimeng">即梦</option><option value="xiaoyunque">小云雀</option></select></label>
               <label>即梦账号<select name="jimengAccountId" defaultValue={jimengAccountId}><option value="account1">即梦 · 账号1</option><option value="account2" disabled={!jimengAccount2Enabled}>即梦 · 苏打{jimengAccount2Enabled ? "" : "（8月9日13:00启用）"}</option></select></label>
-              <label>小云雀账号<select name="xiaoyunqueAccountId" defaultValue={resolvedXiaoyunqueAccountId}><option value="account1">{xiaoyunqueAccountName("account1", data.settings)}</option><option value="account2">{xiaoyunqueAccountName("account2", data.settings)}</option></select></label>
+              <label>小云雀账号<select name="xiaoyunqueAccountId" defaultValue={resolvedXiaoyunqueAccountId}><option value="account1">{xiaoyunqueAccountName("account1", data.settings)}</option><option value="account2" disabled={data.settings.xiaoyunqueBackend === "cli"}>{xiaoyunqueAccountName("account2", data.settings)}</option></select></label>
             </div>
             <label>视频提示词<textarea name="prompt" rows={5} required placeholder="描述人物动作、镜头运动、光线、环境音与连续性…" /></label>
             <label className="upload-zone">
@@ -4747,391 +6390,24 @@ export default function Home() {
       )}
 
       {showSettings && (
-        <div className="drawer-backdrop" onMouseDown={() => setShowSettings(false)}>
-          <aside className="settings-drawer" onMouseDown={(event) => event.stopPropagation()}>
-            <div className="modal-head">
-              <div><p className="eyebrow">本机配置</p><h2>系统设置</h2></div>
+        <div className="settings-modal-backdrop" onMouseDown={() => setShowSettings(false)}>
+          <section className="settings-modal-dialog" onMouseDown={(event) => event.stopPropagation()}>
+            <header className="settings-modal-head">
+              <div><p className="eyebrow">本机配置</p><h2>系统设置</h2><small>全局只管理模型与账号；项目参数回到各自项目模块。</small></div>
               <button className="icon-button" onClick={() => setShowSettings(false)}><X size={17} /></button>
+            </header>
+            <nav className="settings-modal-sidebar" aria-label="系统设置分区">
+              <button type="button" className={settingsTab === "models" ? "active" : ""} onClick={() => setSettingsTab("models")}><Sparkles size={16} /><span><strong>模型添加</strong><small>API 与模型组件</small></span></button>
+              <button type="button" className={settingsTab === "accounts" ? "active" : ""} onClick={() => setSettingsTab("accounts")}><Users size={16} /><span><strong>账号管理</strong><small>积分与会员周期</small></span></button>
+            </nav>
+            <div className="settings-modal-content">
+              {settingsTab === "models" && <><div className="settings-content-title"><h3>模型添加</h3><p>只配置已经接入的模型服务；保存配置不会启动任务。</p></div><LeleAnalysisSettings onToast={(tone, text) => setToast({ tone, text })} /></>}
+              {settingsTab === "accounts" && <><div className="settings-content-title"><h3>账号管理</h3><p>{selectedProject ? `${selectedProject.name} · 4 个即梦账号 / 2 个小云雀账号` : "请先选择项目"}</p></div><PlatformAccountSettings projectId={selectedProject?.id ?? null} onToast={(tone, text) => setToast({ tone, text })} /></>}
             </div>
-            <section className="setting-section">
-              <div className="setting-copy"><strong>模拟模式</strong><small>模拟任务不访问网站或消耗额度；登录按钮仍会打开真实网站。</small></div>
-              <button
-                type="button"
-                aria-label={
-                  data.settings.simulationMode
-                    ? "关闭模拟模式"
-                    : "开启模拟模式"
-                }
-                className={data.settings.simulationMode ? "toggle on" : "toggle"}
-                disabled={busy === "settings"}
-                onClick={() =>
-                  void runAction(
-                    "settings",
-                    () =>
-                      api("/api/settings", {
-                        method: "PATCH",
-                        body: JSON.stringify({ simulationMode: !data.settings.simulationMode }),
-                      }),
-                    data.settings.simulationMode ? "已切换到真实网站模式" : "已切换到模拟模式",
-                  )
-                }
-              ><span /></button>
-            </section>
-            <section className="setting-section vertical">
-              <div className="setting-copy">
-                <strong>当前项目资产生图风格</strong>
-                <small>统一约束人物服装、场景建筑和道具工艺；不会再根据剧情关键词自行改判时代。</small>
-              </div>
-              <label>视觉世界
-                <select key={`${selectedProject?.id ?? "none"}-${selectedProject?.visualStyle ?? "modern"}`} id="project-visual-style" disabled={!selectedProject} defaultValue={selectedProject?.visualStyle ?? "modern"}>
-                  {VISUAL_STYLE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                </select>
-              </label>
-              <label>项目补充说明
-                <textarea key={`${selectedProject?.id ?? "none"}-style-notes`} id="project-visual-style-notes" disabled={!selectedProject} rows={4} defaultValue={selectedProject?.visualStyleNotes ?? ""} placeholder="写明具体年份/朝代阶段、地域、阶层、技术上限、材料或禁止元素。" />
-              </label>
-              <button type="button" className="secondary-button full" disabled={!selectedProject || busy === "project-visual-style"} onClick={() => {
-                if (!selectedProject) return;
-                const visualStyle = (document.getElementById("project-visual-style") as HTMLSelectElement | null)?.value as ProjectVisualStyle;
-                const visualStyleNotes = (document.getElementById("project-visual-style-notes") as HTMLTextAreaElement | null)?.value.trim() ?? "";
-                void runAction("project-visual-style", () => api(`/api/projects/${selectedProject.id}/visual-style`, { method: "PATCH", body: JSON.stringify({ visualStyle, visualStyleNotes }) }), "项目资产生图风格已保存");
-              }}>保存资产生图风格</button>
-            </section>
-            <section className="setting-section vertical">
-              <div className="setting-copy">
-                <strong>当前项目视频下载目录</strong>
-                <small>
-                  自动按数字集数建文件夹；同一 shot 的重复视频依次追加 .1、.2，绝不覆盖。
-                </small>
-              </div>
-              <label>
-                视频原始素材根目录
-                <div className="path-input">
-                  <input
-                    key={`${selectedProject?.id ?? "none"}-${selectedProject?.videoOutputRoot ?? ""}`}
-                    ref={videoOutputRootRef}
-                    disabled={!selectedProject}
-                    defaultValue={selectedProject?.videoOutputRoot ?? ""}
-                    placeholder="/Volumes/Six/荒野求生/原始素材"
-                  />
-                  <button
-                    type="button"
-                    disabled={!selectedProject}
-                    onClick={() =>
-                      void api<{ path: string | null }>(
-                        "/api/system/choose-directory",
-                        { method: "POST" },
-                      ).then((result) => {
-                        if (result.path && videoOutputRootRef.current) {
-                          videoOutputRootRef.current.value = result.path;
-                        }
-                      })
-                    }
-                  >
-                    <FolderOpen size={16} /> 选择
-                  </button>
-                </div>
-              </label>
-              <div className="folder-preview">
-                <FolderOpen size={17} />
-                <span>
-                  <strong>命名示例</strong>
-                  27/27-shot 01.mp4 · 27/27-shot 01.1.mp4
-                </span>
-              </div>
-              <button
-                type="button"
-                className="secondary-button full"
-                disabled={!selectedProject || busy === "video-storage"}
-                onClick={() => {
-                  if (!selectedProject) return;
-                  void runAction(
-                    "video-storage",
-                    () =>
-                      api(`/api/projects/${selectedProject.id}/storage`, {
-                        method: "PATCH",
-                        body: JSON.stringify({
-                          videoOutputRoot:
-                            videoOutputRootRef.current?.value.trim() ?? "",
-                        }),
-                      }),
-                    "视频下载目录已保存",
-                  );
-                }}
-              >
-                保存视频下载目录
-              </button>
-            </section>
-            <section className="setting-section vertical">
-              <div className="setting-copy">
-                <strong>审核通过后自动生成分镜</strong>
-                <small>
-                  自动运行拆镜技能，按 1-10、11-20 归档提示词；复用已有资产并补齐缺图。角色站位图、白膜故事板和线稿故事板均不自动生成，资产齐全后由你手动选择。
-                </small>
-              </div>
-              <div className="rough-cut-master">
-                <span>{projectStoryboardAutomationSettings?.enabled ? "自动流水线已启用" : "默认关闭"}</span>
-                <button
-                  type="button"
-                  aria-label={projectStoryboardAutomationSettings?.enabled ? "停用自动分镜" : "启用自动分镜"}
-                  className={projectStoryboardAutomationSettings?.enabled ? "toggle on" : "toggle"}
-                  disabled={!selectedProject || busy === "storyboard-automation-toggle"}
-                  onClick={() => {
-                    if (!selectedProject) return;
-                    void runAction(
-                      "storyboard-automation-toggle",
-                      () => api(`/api/projects/${selectedProject.id}/storyboard-automation-settings`, {
-                        method: "PATCH",
-                        body: JSON.stringify({
-                          enabled: !projectStoryboardAutomationSettings?.enabled,
-                        }),
-                      }),
-                      projectStoryboardAutomationSettings?.enabled
-                        ? "自动分镜流水线已停用"
-                        : "自动分镜流水线已启用并开始检查可续跑任务",
-                    );
-                  }}
-                ><span /></button>
-              </div>
-              <label>
-                分镜提示词根目录
-                <div className="path-input">
-                  <input
-                    key={`${selectedProject?.id ?? "none"}-${projectStoryboardAutomationSettings?.promptOutputRoot ?? ""}`}
-                    ref={storyboardPromptRootRef}
-                    disabled={!selectedProject}
-                    defaultValue={projectStoryboardAutomationSettings?.promptOutputRoot ?? ""}
-                    placeholder="/Volumes/Six/荒野求生/分镜提示词"
-                  />
-                  <button
-                    type="button"
-                    disabled={!selectedProject}
-                    onClick={() => void api<{ path: string | null }>(
-                      "/api/system/choose-directory",
-                      { method: "POST" },
-                    ).then((result) => {
-                      if (result.path && storyboardPromptRootRef.current) {
-                        storyboardPromptRootRef.current.value = result.path;
-                      }
-                    })}
-                  >
-                    <FolderOpen size={16} /> 选择
-                  </button>
-                </div>
-              </label>
-              <div className="folder-preview">
-                <FolderOpen size={17} />
-                <span>
-                  <strong>固定十集分组</strong>
-                  1-10/EP001-拆镜提示词.txt · 11-20/EP011-拆镜提示词.txt
-                </span>
-              </div>
-              <button
-                type="button"
-                className="secondary-button full"
-                disabled={!selectedProject || busy === "storyboard-automation-save"}
-                onClick={() => {
-                  if (!selectedProject) return;
-                  void runAction(
-                    "storyboard-automation-save",
-                    () => api(`/api/projects/${selectedProject.id}/storyboard-automation-settings`, {
-                      method: "PATCH",
-                      body: JSON.stringify({
-                        promptOutputRoot: storyboardPromptRootRef.current?.value.trim() ?? "",
-                        groupSize: 10,
-                      }),
-                    }),
-                    "分镜归档目录已保存",
-                  );
-                }}
-              >
-                保存分镜自动化设置
-              </button>
-              <button
-                type="button"
-                className="secondary-button full"
-                disabled={!selectedProject || !projectStoryboardAutomationSettings?.enabled || busy === "storyboard-automation-resume"}
-                onClick={() => {
-                  if (!selectedProject) return;
-                  void runAction(
-                    "storyboard-automation-resume",
-                    () => api(`/api/projects/${selectedProject.id}/storyboard-automation/run`, {
-                      method: "POST",
-                      body: JSON.stringify({}),
-                    }),
-                    "已检查并续跑未完成的资产与视觉参考图任务",
-                  );
-                }}
-              >
-                <RefreshCw size={15} /> 检查并续跑
-              </button>
-            </section>
-            <section className="setting-section vertical">
-              <div className="setting-copy">
-                <strong>自动粗剪与剪映草稿</strong>
-                <small>
-                  每 10 集一份草稿；首次必须先在剪映中打开测试草稿并手工确认。
-                </small>
-              </div>
-              <label>
-                剪映草稿根目录
-                <div className="path-input">
-                  <input
-                    key={`${selectedProject?.id ?? "none"}-${projectRoughCutSettings?.draftRoot ?? ""}`}
-                    ref={roughCutDraftRootRef}
-                    disabled={!selectedProject}
-                    defaultValue={projectRoughCutSettings?.draftRoot ?? ""}
-                    placeholder="~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
-                  />
-                  <button
-                    type="button"
-                    disabled={!selectedProject}
-                    onClick={() => void api<{ path: string | null }>(
-                      "/api/system/choose-directory",
-                      { method: "POST" },
-                    ).then((result) => {
-                      if (result.path && roughCutDraftRootRef.current) roughCutDraftRootRef.current.value = result.path;
-                    })}
-                  ><FolderOpen size={16} />选择</button>
-                </div>
-              </label>
-              <label>
-                视觉分析模型
-                <input
-                  name="roughCutAnalysisModel"
-                  defaultValue={projectRoughCutSettings?.analysisModel ?? "gpt-5.6-terra"}
-                  placeholder="gpt-5.6-terra"
-                />
-              </label>
-              <button
-                type="button"
-                className="secondary-button full"
-                disabled={!selectedProject || busy === "rough-cut-settings"}
-                onClick={(event) => {
-                  const section = event.currentTarget.closest("section");
-                  const model = section?.querySelector<HTMLInputElement>('input[name="roughCutAnalysisModel"]')?.value.trim();
-                  updateRoughCutSettings({
-                    draftRoot: roughCutDraftRootRef.current?.value.trim() ?? "",
-                    ...(model ? { analysisModel: model } : {}),
-                  }, "自动粗剪设置已保存");
-                }}
-              >保存自动粗剪设置</button>
-              <div className="safety-note">
-                <ShieldCheck size={17} />
-                <p><strong>安全规则</strong>检测到剪映打开或草稿有人工改动时会立即暂停，绝不覆盖。</p>
-              </div>
-            </section>
-            <section className="setting-section vertical">
-              <div className="setting-copy">
-                <strong>即梦项目资产库复用</strong>
-                <small>
-                  按实体名称、用途和图片指纹登记；同图直接调用，图片替换后才建立新版本。
-                </small>
-              </div>
-              <div className="folder-preview">
-                <Layers3 size={17} />
-                <span>
-                  <strong>{projectPlatformAssets.length} 个已登记资产</strong>
-                  已复用{" "}
-                  {
-                    projectPlatformAssets.filter(
-                      (asset) => asset.status === "reused",
-                    ).length
-                  }{" "}
-                  · 本次新上传{" "}
-                  {
-                    projectPlatformAssets.filter(
-                      (asset) => asset.status === "uploaded",
-                    ).length
-                  }{" "}
-                  · 等待确认{" "}
-                  {
-                    projectPlatformAssets.filter(
-                      (asset) => asset.status === "pending",
-                    ).length
-                  }
-                </span>
-              </div>
-              <small>
-                音频人物使用角色名；不占音频位的人物使用“角色名_图片”，避免误选带音频主体。
-              </small>
-              <label>
-                即梦执行后端
-                <select
-                  value={data.settings.jimengBackend}
-                  disabled={busy === "settings"}
-                  onChange={(event) => void runAction(
-                    "settings",
-                    () => api("/api/settings", {
-                      method: "PATCH",
-                      body: JSON.stringify({ jimengBackend: event.target.value }),
-                    }),
-                    event.target.value === "cli" ? "已切换到即梦官方 CLI" : "已切换到即梦固定画布",
-                  )}
-                >
-                  <option value="canvas">固定画布（原流程）</option>
-                  <option value="cli">官方 CLI（当前 OAuth 账号）</option>
-                </select>
-                <small>CLI 任务保存 submit_id 并自动查询、下载、校验与归档；account2 请继续使用固定画布。</small>
-              </label>
-            </section>
-            {data.platforms.map((platform) => {
-              const isJimeng = platform.platform === "jimeng";
-              return (
-                <section className="setting-section vertical" key={platform.platform}>
-                  <div className="setting-title"><PlatformMark platform={platform.platform} /><strong>{platformName(platform.platform)}</strong><small>当前发送：{isJimeng ? jimengAccountName(jimengAccountId, data.settings) : xiaoyunqueAccountName(resolvedXiaoyunqueAccountId, data.settings)}{!isJimeng && xiaoyunqueAccountId === "auto" ? "（自动）" : ""}</small></div>
-                  <label>最大并发槽位<input type="number" min="1" max="50" defaultValue={platform.maxConcurrency} onBlur={(event) => void runAction(`cap-${platform.platform}`, () => api(`/api/platforms/${platform.platform}`, { method: "PATCH", body: JSON.stringify({ maxConcurrency: Number(event.target.value) }) }), "并发设置已保存")} /></label>
-                  {isJimeng ? (
-                    <>
-                      <div className="xiaoyunque-account-switch" role="group" aria-label="当前即梦发送账号">
-                        {(["account1", "account2"] as const).map((accountId) => <button key={accountId} type="button" disabled={accountId === "account2" && !jimengAccount2Enabled} className={jimengAccountId === accountId ? "is-active" : ""} onClick={() => setJimengAccountId(accountId)}>{jimengAccountName(accountId, data.settings)}{accountId === "account2" && !jimengAccount2Enabled ? " · 8月9日13:00启用" : ""}</button>)}
-                      </div>
-                      {([
-                        { id: "account1" as const, field: "jimengCanvasUrl", url: selectedProject?.jimengCanvasUrl ?? "", ref: jimengCanvasRef },
-                        { id: "account2" as const, field: "jimengCanvasUrl2", url: selectedProject?.jimengCanvasUrl2 ?? "", ref: jimengCanvasRef2 },
-                      ]).map((account) => (
-                        <div className={`xiaoyunque-account-card ${jimengAccountId === account.id ? "is-active" : ""}`} key={account.id}>
-                          <div><strong>{jimengAccountName(account.id, data.settings)}</strong><small>{account.id === "account2" && !jimengAccount2Enabled ? "已登录 · 北京时间8月9日13:00自动启用" : "独立 Chrome 登录态 · 独立项目画布"}</small></div>
-                          <label>当前项目固定画布<input key={`${selectedProject?.id ?? "none"}-${account.id}-${account.url}`} ref={account.ref} type="url" disabled={!selectedProject} defaultValue={account.url} placeholder="https://jimeng.jianying.com/..." /></label>
-                          <div className="xiaoyunque-account-actions">
-                            <button type="button" className="secondary-button" disabled={!selectedProject || busy === `jimeng-canvas-${account.id}`} onClick={() => { if (!selectedProject) return; void runAction(`jimeng-canvas-${account.id}`, () => api(`/api/projects/${selectedProject.id}/canvases`, { method: "PATCH", body: JSON.stringify({ [account.field]: account.ref.current?.value.trim() ?? "" }) }), `${jimengAccountName(account.id, data.settings)}项目画布已保存`); }}>保存画布</button>
-                            <button type="button" className="secondary-button" onClick={() => void runAction(`login-jimeng-${account.id}`, () => api(`/api/platforms/jimeng/login?${new URLSearchParams({ ...(selectedProjectId ? { projectId: selectedProjectId } : {}), jimengAccountId: account.id }).toString()}`, { method: "POST" }), `已打开${jimengAccountName(account.id, data.settings)}独立登录页`)}><LogIn size={15} /> 登录/切换</button>
-                          </div>
-                        </div>
-                      ))}
-                      <div className="workflow-note"><strong>固定 Agent 流程</strong><span>视频 · 9:16 · Seedance 2.0 非 VIP · 15 秒 · 720P · 自动关闭</span><code>{data.settings.jimengPromptPrefix}</code><small>每条提示词都以此句开头；确认画布出现新的视频等待框后才会发送下一条。</small></div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="xiaoyunque-account-switch" role="group" aria-label="当前小云雀发送账号">
-                        <button type="button" className={xiaoyunqueAccountId === "auto" ? "is-active" : ""} onClick={() => setXiaoyunqueAccountId("auto")}>自动优先</button>
-                        {(["account1", "account2"] as const).map((accountId) => <button key={accountId} type="button" className={xiaoyunqueAccountId === accountId ? "is-active" : ""} onClick={() => setXiaoyunqueAccountId(accountId)}>{xiaoyunqueAccountName(accountId, data.settings)}</button>)}
-                      </div>
-                      {([
-                        { id: "account1" as const, label: xiaoyunqueAccountName("account1", data.settings), field: "xiaoyunqueCanvasUrl", url: selectedProject?.xiaoyunqueCanvasUrl ?? "", ref: xiaoyunqueCanvasRef },
-                        { id: "account2" as const, label: xiaoyunqueAccountName("account2", data.settings), field: "xiaoyunqueCanvasUrl2", url: selectedProject?.xiaoyunqueCanvasUrl2 ?? "", ref: xiaoyunqueCanvasRef2 },
-                      ]).map((account) => (
-                        <div className={`xiaoyunque-account-card ${xiaoyunqueAccountId === account.id ? "is-active" : ""}`} key={account.id}>
-                          <div><strong>{account.label}</strong><small>独立 Chrome 登录态 · 独立项目画布</small></div>
-                          <label>每月积分重置日<input type="number" min="1" max="31" defaultValue={(account.id === "account1" ? data.settings.xiaoyunqueAccount1ResetDay : data.settings.xiaoyunqueAccount2ResetDay) ?? ""} placeholder="1–31" onBlur={(event) => { const raw = event.target.value.trim(); void runAction(`reset-day-${account.id}`, () => api("/api/settings", { method: "PATCH", body: JSON.stringify({ [account.id === "account1" ? "xiaoyunqueAccount1ResetDay" : "xiaoyunqueAccount2ResetDay"]: raw ? Number(raw) : null }) }), `${account.label}积分重置日已保存`); }} /></label>
-                          <label>重置小时（北京时间）<input type="number" min="0" max="23" defaultValue={account.id === "account1" ? data.settings.xiaoyunqueAccount1ResetHour : data.settings.xiaoyunqueAccount2ResetHour} onBlur={(event) => { void runAction(`reset-hour-${account.id}`, () => api("/api/settings", { method: "PATCH", body: JSON.stringify({ [account.id === "account1" ? "xiaoyunqueAccount1ResetHour" : "xiaoyunqueAccount2ResetHour"]: Number(event.target.value) }) }), `${account.label}积分重置小时已保存`); }} /></label>
-                          <label>当前项目固定画布<input key={`${selectedProject?.id ?? "none"}-${account.id}-${account.url}`} ref={account.ref} type="url" disabled={!selectedProject} defaultValue={account.url} placeholder="https://xyq.jianying.com/project?..." /></label>
-                          <div className="xiaoyunque-account-actions">
-                            <button type="button" className="secondary-button" disabled={!selectedProject || busy === `xiaoyunque-canvas-${account.id}`} onClick={() => { if (!selectedProject) return; void runAction(`xiaoyunque-canvas-${account.id}`, () => api(`/api/projects/${selectedProject.id}/canvases`, { method: "PATCH", body: JSON.stringify({ [account.field]: account.ref.current?.value.trim() ?? "" }) }), `${account.label}项目画布已保存`); }}>保存画布</button>
-                            <button type="button" className="secondary-button" onClick={() => void runAction(`login-xiaoyunque-${account.id}`, () => api(`/api/platforms/xiaoyunque/login?${new URLSearchParams({ ...(selectedProjectId ? { projectId: selectedProjectId } : {}), xiaoyunqueAccountId: account.id }).toString()}`, { method: "POST" }), `已打开小云雀${account.label}独立登录页`)}><LogIn size={15} /> 登录/切换</button>
-                          </div>
-                        </div>
-                      ))}
-                      <div className="workflow-note"><strong>双账号固定画布 · Seedance 2.0 非 VIP</strong><small>自动模式按下一次积分重置时间选择：苏打每月10日15:00，SixReel每月28日19:00（北京时间）；也可临时手动指定。两个账号使用独立登录态和各自固定画布。</small></div>
-                    </>
-                  )}
-                </section>
-              );
-            })}
-            <div className="safety-note"><AlertTriangle size={17} /><p><strong>安全边界</strong>系统不会绕过验证码、风控或平台并发限制；遇到安全验证时会暂停对应平台。</p></div>
-          </aside>
+          </section>
         </div>
       )}
+
 
       {toast && <div className={`toast toast-${toast.tone}`}>{toast.tone === "ok" ? <Check size={16} /> : <AlertTriangle size={16} />}{toast.text}</div>}
     </main>

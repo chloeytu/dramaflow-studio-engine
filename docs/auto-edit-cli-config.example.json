@@ -1,0 +1,38 @@
+{
+  "videoType": "ai_short_drama",
+  "publishPlatform": "local_review",
+  "pace": "fast",
+  "subtitle": {
+    "mode": "provided",
+    "language": "zh-CN",
+    "singleLine": true,
+    "maxCharacters": 11,
+    "removePunctuation": true,
+    "burnIn": true,
+    "requirements": "专名按剧本校对，使用剪映识别字幕系统默认位置"
+  },
+  "visual": {
+    "aspectRatio": "9:16",
+    "cropMode": "fill",
+    "transitionStyle": "hard_cut",
+    "allowGeneratedFill": false,
+    "requirements": "主体居中，不改变任何视频时间区间"
+  },
+  "audio": {
+    "originalAudio": "keep",
+    "voiceover": "keep_existing",
+    "music": "none",
+    "soundEffects": "none",
+    "requirements": "对白优先"
+  },
+  "output": {
+    "container": "mp4",
+    "videoCodec": "h264",
+    "audioCodec": "aac",
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "requirements": "草稿与证据按集数归档"
+  },
+  "requirements": "每个批准源视频只进入时间线一次，0 秒到媒体末尾，1×，只按 Shot 顺序完整拼接"
+}
