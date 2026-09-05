@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { APP_DATA_DIR, DATABASE_PATH, now } from "./config.js";
 import { JIMENG_PROMPT_PREFIX } from "../shared/types.js";
 import { STANDARD_CHARACTER_REFERENCE_SUFFIX } from "./market-fashion.js";
+import { episodeNumberForArtifactTextFile } from "./writing/parser.js";
 import {
   canonicalAssetName,
   assetNamesEquivalent,
@@ -7054,11 +7055,32 @@ export class DramaDatabase {
     if (!existsSync(source.path) || fileSha256(source.path) !== source.checksum) {
       return fail(`EP${episodeNumber} 批准剧本产物被外部修改或缺失`);
     }
-    const sourceFile = ((source.metadata.textFiles as Array<{
+    const sourceEpisodeNumbers =
+      (source.metadata.episodeNumbers as unknown[] | undefined) ?? [];
+    const sourceFiles = ((source.metadata.textFiles as Array<{
       path?: string;
       sha256?: string;
-    }> | undefined) ?? []).find((item) =>
-      item.path && Number(basename(item.path).match(/EP(\d{3})/i)?.[1] ?? 0) === episodeNumber,
+      episodeNumber?: number;
+    }> | undefined) ?? []);
+    const strongMatches = sourceFiles.filter((item) =>
+      item.path && episodeNumberForArtifactTextFile(item, -1, []) === episodeNumber,
+    );
+    const boundSourceFile = sourceFiles.find((item) =>
+      item.path === first!.sourceScriptPath && item.sha256 === first!.sourceScriptSha256,
+    );
+    if (
+      boundSourceFile &&
+      strongMatches.length &&
+      !strongMatches.includes(boundSourceFile)
+    ) {
+      return fail(`EP${episodeNumber} 批准剧本的单集 TXT 集数、路径或校验和互相冲突`);
+    }
+    if (strongMatches.length > 1) {
+      return fail(`EP${episodeNumber} 批准剧本存在多份单集 TXT 记录`);
+    }
+    const sourceFile = boundSourceFile ?? strongMatches[0] ?? sourceFiles.find((item, index) =>
+      item.path &&
+      episodeNumberForArtifactTextFile(item, index, sourceEpisodeNumbers) === episodeNumber,
     );
     if (!sourceFile?.path || !sourceFile.sha256) {
       return fail(`EP${episodeNumber} 批准剧本缺少单集 TXT 血缘记录`);

@@ -4927,9 +4927,12 @@ test("storyboard lineage freezes stale prompts and binds generation to the curre
 
   const scriptDirectory = join(root, "EP001-005", "approved");
   await mkdir(scriptDirectory, { recursive: true });
-  const scriptPath = join(scriptDirectory, "EP001.txt");
+  const scriptPath = join(scriptDirectory, "creator-approved-final.txt");
   const scriptText = "第1集\n张煜：开始。\n";
   await writeFile(scriptPath, scriptText, "utf8");
+  const otherScriptPath = join(scriptDirectory, "another-creator-approved-final.txt");
+  const otherScriptText = "第2集\n张煜：继续。\n";
+  await writeFile(otherScriptPath, otherScriptText, "utf8");
   const batchPath = join(root, "batch-v1.json");
   const batchText = JSON.stringify({ data: { scripts: [{ episode: 1 }] } });
   await writeFile(batchPath, batchText, "utf8");
@@ -4940,8 +4943,11 @@ test("storyboard lineage freezes stale prompts and binds generation to the curre
     path: batchPath,
     checksum: digest(batchText),
     metadata: {
-      episodeNumbers: [1],
-      textFiles: [{ path: scriptPath, sha256: digest(scriptText) }],
+      episodeNumbers: [1, 2],
+      textFiles: [
+        { path: otherScriptPath, sha256: digest(otherScriptText) },
+        { path: scriptPath, sha256: digest(scriptText) },
+      ],
     },
   });
   database.upsertEpisodeWritingState(project.id, 1, {
